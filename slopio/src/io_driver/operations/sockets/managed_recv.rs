@@ -29,6 +29,17 @@ pub fn socket_managed_recv<S: BufRingSpec>(socket: &SocketWrapper) -> ManagedRec
 
 impl<S: BufRingSpec> ManagedRecv<S> {
     fn from_socket(socket: &SocketWrapper) -> Self {
+        // A one-shot recv the kernel cannot park on poll (apoll allocation
+        // failed, or 128 wakeups found nothing) runs in io-wq, which commits
+        // the rest of the head buffer up front and can post its completion
+        // after later ones: offsets would no longer follow completion order.
+        const {
+            assert!(
+                S::MIN_LEFT == 0,
+                "a one-shot recv may run in io-wq, which takes the whole head buffer out \
+                 of order: receive from an incremental ring with MultiRecv"
+            );
+        }
         Self {
             id: None,
             socket: socket.share(),
