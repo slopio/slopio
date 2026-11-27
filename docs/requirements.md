@@ -10,8 +10,10 @@ The ring is opened with `COOP_TASKRUN`, `SINGLE_ISSUER` and `DEFER_TASKRUN`, so 
 |--------|-----------------|
 | 6.1 | Baseline. Ring setup, owned-buffer send and receive, provided buffer rings, multishot accept and receive, zero-copy send, registered buffers, cross-worker messaging, timers, file I/O, TCP connect. |
 | 6.5 | Waiting on child processes. |
+| 6.12 | Incremental buffer rings, `incremental(min_left = 1)`. |
+| 7.1 | Incremental buffer rings with a larger `min_left`. Backported to some distribution kernels: Ubuntu's 7.0.0-44 has it. |
 
-Everything works on 6.5 or later. On 6.1 to 6.4 the runtime works, but waiting on a process fails at submission with `EINVAL` rather than at compile time. Distributions shipping a suitable kernel out of the box include Debian 12 with backports or Debian 13, Ubuntu 24.04, Fedora 40 and later, and any rolling release.
+Everything but incremental buffer rings works on 6.5 or later. A ring declared incremental is never consumed another way: on a kernel without what it asks for, the runtime fails to start and says which kernel it needs. On 6.1 to 6.4 the runtime works, but waiting on a process fails at submission with `EINVAL` rather than at compile time. Distributions shipping a suitable kernel out of the box include Debian 12 with backports or Debian 13, Ubuntu 24.04, Fedora 40 and later, and any rolling release.
 
 ## Permissions and containers
 

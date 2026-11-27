@@ -1327,9 +1327,9 @@ fn a_payload_split_across_a_batch_fills_successive_buffers() {
     while let Some(completion) = ring.pop_completion() {
         let bid = cqueue::buffer_select(completion.flags).expect("F_BUFFER");
         // No driver here to account the consumption.
-        TinyRing::consumed(bid, completion.result);
+        let offset = TinyRing::consumed(bid, completion.result, completion.flags);
         let len = completion.result as usize;
-        got.extend_from_slice(TinyRing::make_buffer(bid, len).as_ref());
+        got.extend_from_slice(TinyRing::make_buffer(bid, offset, len).as_ref());
     }
 
     assert_eq!(got, payload, "the two halves did not reassemble");
@@ -1351,8 +1351,8 @@ fn a_managed_recv_lands_in_a_provided_buffer() {
     // driver finds it.
     let bid = cqueue::buffer_select(completion.flags).expect("F_BUFFER was set");
     // No driver here to account the consumption.
-    TestRing::consumed(bid, completion.result);
-    let buffer = TestRing::make_buffer(bid, 5);
+    let offset = TestRing::consumed(bid, completion.result, completion.flags);
+    let buffer = TestRing::make_buffer(bid, offset, 5);
     assert_eq!(
         buffer.as_ref(),
         b"hello",
@@ -1376,10 +1376,10 @@ fn recycling_hands_the_same_buffer_back_out() {
         let bid = cqueue::buffer_select(completion.flags).expect("F_BUFFER");
         seen.push(bid);
         // No driver here to account the consumption.
-        TinyRing::consumed(bid, completion.result);
+        let offset = TinyRing::consumed(bid, completion.result, completion.flags);
         // Dropping recycles it, which is plain userspace memory traffic — the
         // same code production runs.
-        drop(TinyRing::make_buffer(bid, 1));
+        drop(TinyRing::make_buffer(bid, offset, 1));
     }
 
     // Four reads through a ring of two: the ids had to come back around.
@@ -1404,7 +1404,7 @@ fn a_leaked_buffer_drains_the_ring() {
 
         let completion = ring.pop_completion().expect("a completion");
         let bid = cqueue::buffer_select(completion.flags).expect("F_BUFFER");
-        std::mem::forget(TinyRing::make_buffer(bid, 1));
+        std::mem::forget(TinyRing::make_buffer(bid, 0, 1));
     }
 
     // The ring is dry, and a real one says exactly this. Today a leaked
@@ -1736,8 +1736,10 @@ fn read_rearming(ring: &mut FakeRing, fd: i32) -> (Vec<u8>, Vec<i32>) {
                 if c.result > 0 {
                     let bid = cqueue::buffer_select(c.flags).expect("F_BUFFER");
                     // No driver here to account the consumption.
-                    TestRing::consumed(bid, c.result);
-                    got.extend_from_slice(TestRing::make_buffer(bid, c.result as usize).as_ref());
+                    let offset = TestRing::consumed(bid, c.result, c.flags);
+                    got.extend_from_slice(
+                        TestRing::make_buffer(bid, offset, c.result as usize).as_ref(),
+                    );
                 }
                 if !cqueue::more(c.flags) {
                     over = Some(c.result);

@@ -133,5 +133,9 @@ name = "bytes_ring"
 required-features = ["simulation"]
 
 [[test]]
+name = "buf_ring_incremental"
+required-features = ["simulation"]
+
+[[test]]
 name = "spawn_next"
 required-features = ["simulation"]

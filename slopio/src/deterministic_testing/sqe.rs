@@ -62,6 +62,10 @@ pub const IORING_CQE_BUFFER_SHIFT: u32 = 16;
 /// `user_data`, so the op stays in flight.
 pub const IORING_CQE_F_MORE: u32 = 2;
 
+/// `IORING_CQE_F_BUF_MORE` — on an incremental ring, the buffer stays at the
+/// head for the completions that follow.
+pub const IORING_CQE_F_BUF_MORE: u32 = 1 << 4;
+
 /// `IORING_ACCEPT_MULTISHOT`, in [`Sqe::ioprio`].
 pub const IORING_ACCEPT_MULTISHOT: u16 = 1;
 

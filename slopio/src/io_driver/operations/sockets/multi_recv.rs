@@ -186,7 +186,7 @@ impl<S: BufRingSpec, O: SocketOwner, const QUEUE_SIZE: usize> MultiRecv<S, O, QU
         }
         let len = event.result as usize;
         let buffer_id = buffer_select(event.flags).unwrap();
-        Ok(S::make_buffer(buffer_id, len))
+        Ok(S::make_buffer(buffer_id, event.buf_offset, len))
     }
 }
 

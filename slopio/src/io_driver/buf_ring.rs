@@ -13,24 +13,38 @@ use std::ptr::NonNull;
 
 use crate::io_driver::{BufRingHooks, IODriver, RingHandle};
 
-/// Hands out the next buffer of one group, as `(bid, pointer, capacity)`.
+/// How a simulated kernel consumes one group's ring.
 ///
-/// A plain function pointer because a ring is reached by `bgid` — a number off
+/// Plain function pointers because a ring is reached by `bgid` — a number off
 /// the SQE — while the buffers live in a per-spec thread-local keyed by type.
-pub type BufRingTake = fn() -> Option<(u16, NonNull<u8>, u32)>;
+#[derive(Clone, Copy)]
+pub struct BufRingProvider {
+    /// The buffer at the head, as `(bid, where to write, room left)`; `None`
+    /// once the ring is drained.
+    pub peek: fn() -> Option<(u16, NonNull<u8>, u32)>,
+    /// Account `n` bytes written there. True if the buffer stays at the head
+    /// for more: `IORING_CQE_F_BUF_MORE`.
+    pub commit: fn(u32) -> bool,
+}
 
 /// Build this spec's ring, registering it with whichever backend the driver is
 /// on.
 ///
 /// The branch lives here rather than in [`define_buf_ring!`] because the macro
 /// expands into the caller's crate, where a `cfg` on *this* crate's features
-/// would mean nothing. `take` is ignored unless the ring is simulated.
-pub fn install_buf_ring<const BUFFER_SIZE: u32, const RING_SIZE: u16, const POOL_SIZE: u32>(
+/// would mean nothing. `provider` is ignored unless the ring is simulated.
+pub fn install_buf_ring<
+    const BUFFER_SIZE: u32,
+    const RING_SIZE: u16,
+    const POOL_SIZE: u32,
+    const MIN_LEFT: u32,
+>(
     ring: RingHandle<'_>,
     bgid: u16,
-    take: BufRingTake,
-) -> std::io::Result<crate::buf_ring_memory::RingBuffer<BUFFER_SIZE, RING_SIZE, POOL_SIZE>> {
-    let _ = take;
+    provider: BufRingProvider,
+) -> std::io::Result<crate::buf_ring_memory::RingBuffer<BUFFER_SIZE, RING_SIZE, POOL_SIZE, MIN_LEFT>>
+{
+    let _ = provider;
     match ring {
         RingHandle::Uring(ring) => crate::buf_ring_memory::RingBuffer::new(ring, 0, bgid),
         // Registration is the only step that needs a kernel; the mapping and
@@ -38,7 +52,7 @@ pub fn install_buf_ring<const BUFFER_SIZE: u32, const RING_SIZE: u16, const POOL
         // the ring, since no kernel will.
         #[cfg(feature = "simulation")]
         RingHandle::Simulated(handle) => {
-            handle.register_buf_ring(bgid, take, BUFFER_SIZE);
+            handle.register_buf_ring(bgid, provider, BUFFER_SIZE);
             crate::buf_ring_memory::RingBuffer::new_unregistered(bgid)
         }
     }
@@ -47,27 +61,32 @@ pub fn install_buf_ring<const BUFFER_SIZE: u32, const RING_SIZE: u16, const POOL
 /// Hand an already-built ring to a new driver on the same thread.
 ///
 /// Only a simulated run may: its ring was reset when the previous run ended,
-/// and the new simulator needs `take` to consume it. A real ring is never
+/// and the new simulator needs `provider` to consume it. A real ring is never
 /// installed twice.
 pub fn reinstall_buf_ring(
     ring: RingHandle<'_>,
     bgid: u16,
-    take: BufRingTake,
+    provider: BufRingProvider,
     capacity: u32,
     name: &str,
 ) {
-    let _ = (bgid, take, capacity);
+    let _ = (bgid, provider, capacity);
     match ring {
         RingHandle::Uring(_) => panic!("buf ring `{name}` already initialized on this thread"),
         #[cfg(feature = "simulation")]
-        RingHandle::Simulated(handle) => handle.register_buf_ring(bgid, take, capacity),
+        RingHandle::Simulated(handle) => handle.register_buf_ring(bgid, provider, capacity),
     }
 }
 
 /// Put a ring back as it was built, once a simulated run has ended.
 #[doc(hidden)]
-pub fn reset_buf_ring<const BUFFER_SIZE: u32, const RING_SIZE: u16, const POOL_SIZE: u32>(
-    rb: &crate::buf_ring_memory::RingBuffer<BUFFER_SIZE, RING_SIZE, POOL_SIZE>,
+pub fn reset_buf_ring<
+    const BUFFER_SIZE: u32,
+    const RING_SIZE: u16,
+    const POOL_SIZE: u32,
+    const MIN_LEFT: u32,
+>(
+    rb: &crate::buf_ring_memory::RingBuffer<BUFFER_SIZE, RING_SIZE, POOL_SIZE, MIN_LEFT>,
 ) {
     #[cfg(feature = "simulation")]
     rb.reset();
@@ -94,15 +113,20 @@ pub trait BufRingSpec: 'static + Sized {
     /// Number of buffers in all; those past `RING_SIZE` wait in a reserve and
     /// enter the ring as it empties.
     const POOL_SIZE: u32;
+    /// Zero for a ring whose every completion takes a buffer of its own.
+    /// Otherwise the ring is consumed incrementally: completions share the
+    /// buffer at the head, each written after the last, and the kernel moves
+    /// on once fewer than `MIN_LEFT` bytes are left in it.
+    const MIN_LEFT: u32;
 
     /// Build the underlying `RingBuffer` and stash it in this spec's
     /// per-thread cell. Called once per worker thread at runtime startup.
     fn init(ring: RingHandle<'_>);
 
-    /// Construct a typed `BorrowedBuffer<Self>` from a completion-event
-    /// `(bid, len)` pair. The returned buffer gives its bytes back to this
-    /// spec's ring on drop.
-    fn make_buffer(bid: u16, len: usize) -> BorrowedBuffer<Self>;
+    /// Construct a typed `BorrowedBuffer<Self>` from a completion: its buffer
+    /// `bid`, where in the buffer its bytes start, and how many there are. The
+    /// returned buffer gives its bytes back to this spec's ring on drop.
+    fn make_buffer(bid: u16, offset: u32, len: usize) -> BorrowedBuffer<Self>;
 
     /// Give back `len` bytes of buffer `bid` that a completion delivered,
     /// without holding a `BorrowedBuffer`: a completion that is discarded
@@ -110,10 +134,11 @@ pub trait BufRingSpec: 'static + Sized {
     /// nothing is owed on it.
     fn release(bid: u16, len: u32);
 
-    /// Account a completion that carried buffer `bid`. Called by the driver,
-    /// once per such completion, before anything else looks at it.
+    /// Account a completion that carried buffer `bid`, and say where in the
+    /// buffer its bytes start. Called by the driver, once per such completion,
+    /// in the order the kernel posted them, before anything else looks at it.
     #[doc(hidden)]
-    fn consumed(bid: u16, result: i32);
+    fn consumed(bid: u16, result: i32, flags: u32) -> u32;
 
     /// What is owed on buffer `bid`, for a view that erases the spec.
     #[doc(hidden)]
@@ -136,7 +161,8 @@ pub trait BufRingSpec: 'static + Sized {
 /// A snapshot of where a ring's buffers are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BufRingUsage {
-    /// Available to the kernel.
+    /// Available to the kernel. On an incremental ring this includes the
+    /// buffer the kernel is still writing, whatever views are already on it.
     pub in_kernel: usize,
     /// Free, waiting for room in the ring.
     pub reserved: usize,
@@ -325,6 +351,18 @@ impl_buf_ring_set_tuple!(A, B, C, D, E, F, G, H, I, J, K, L);
 /// `pool_size` is optional: it reserves more buffers than the ring shows the
 /// kernel at once, and the extra ones enter the ring as it empties. Defaults to
 /// `ring_size`.
+///
+/// `incremental(min_left = N)` is optional too: the ring is then consumed
+/// incrementally, completions sharing the buffer at the head until fewer than
+/// `N` bytes are left in it. `N` must be at least one and below `buffer_size`.
+/// It needs Linux 6.12 with `N = 1`, and 7.1 (or a backport) above: on an
+/// older kernel the runtime fails to start rather than consume the ring
+/// another way.
+///
+/// ```rust,ignore
+/// slopio::define_buf_ring!(pub Stream, bgid = 1, buffer_size = 65536, ring_size = 64,
+///                          incremental(min_left = 1024));
+/// ```
 #[macro_export]
 macro_rules! define_buf_ring {
     (
@@ -333,13 +371,7 @@ macro_rules! define_buf_ring {
         buffer_size = $bsize:literal,
         ring_size = $rsize:literal $(,)?
     ) => {
-        $crate::define_buf_ring!(
-            $vis $name,
-            bgid = $bgid,
-            buffer_size = $bsize,
-            ring_size = $rsize,
-            pool_size = $rsize,
-        );
+        $crate::define_buf_ring!(@spec $vis $name, $bgid, $bsize, $rsize, $rsize, 0);
     };
     (
         $vis:vis $name:ident,
@@ -348,6 +380,37 @@ macro_rules! define_buf_ring {
         ring_size = $rsize:literal,
         pool_size = $psize:literal $(,)?
     ) => {
+        $crate::define_buf_ring!(@spec $vis $name, $bgid, $bsize, $rsize, $psize, 0);
+    };
+    (
+        $vis:vis $name:ident,
+        bgid = $bgid:literal,
+        buffer_size = $bsize:literal,
+        ring_size = $rsize:literal,
+        incremental(min_left = $mleft:literal) $(,)?
+    ) => {
+        $crate::define_buf_ring!(@incremental $vis $name, $bgid, $bsize, $rsize, $rsize, $mleft);
+    };
+    (
+        $vis:vis $name:ident,
+        bgid = $bgid:literal,
+        buffer_size = $bsize:literal,
+        ring_size = $rsize:literal,
+        pool_size = $psize:literal,
+        incremental(min_left = $mleft:literal) $(,)?
+    ) => {
+        $crate::define_buf_ring!(@incremental $vis $name, $bgid, $bsize, $rsize, $psize, $mleft);
+    };
+    (@incremental $vis:vis $name:ident, $bgid:literal, $bsize:literal, $rsize:literal,
+     $psize:literal, $mleft:literal) => {
+        const _: () = assert!(
+            $mleft >= 1,
+            "min_left must be at least 1: the kernel never keeps a full buffer"
+        );
+        $crate::define_buf_ring!(@spec $vis $name, $bgid, $bsize, $rsize, $psize, $mleft);
+    };
+    (@spec $vis:vis $name:ident, $bgid:literal, $bsize:literal, $rsize:literal,
+     $psize:literal, $mleft:literal) => {
         $vis struct $name;
 
         const _: () = {
@@ -355,17 +418,18 @@ macro_rules! define_buf_ring {
             assert!($bgid < 4, "bgid must be below 4");
             assert!($psize >= $rsize, "pool_size must be at least ring_size");
             assert!($psize <= 1 << 16, "pool_size must fit 16-bit buffer ids");
+            assert!($mleft < $bsize, "min_left must be below buffer_size");
         };
 
         const _: () = {
             ::std::thread_local! {
                 static RING: ::std::cell::OnceCell<
-                    $crate::__private::RingBuffer<$bsize, $rsize, $psize>
+                    $crate::__private::RingBuffer<$bsize, $rsize, $psize, $mleft>
                 > = const { ::std::cell::OnceCell::new() };
             }
 
             fn with_ring<R>(
-                f: impl FnOnce(&$crate::__private::RingBuffer<$bsize, $rsize, $psize>) -> R,
+                f: impl FnOnce(&$crate::__private::RingBuffer<$bsize, $rsize, $psize, $mleft>) -> R,
             ) -> R {
                 RING.with(|cell| {
                     f(cell.get().expect(concat!(
@@ -380,27 +444,32 @@ macro_rules! define_buf_ring {
                 const BUFFER_SIZE: u32 = $bsize;
                 const RING_SIZE: u16 = $rsize;
                 const POOL_SIZE: u32 = $psize;
+                const MIN_LEFT: u32 = $mleft;
 
                 fn init(ring: $crate::io_driver::RingHandle<'_>) {
-                    fn take() -> ::core::option::Option<(u16, ::core::ptr::NonNull<u8>, u32)> {
-                        RING.with(|cell| {
-                            let rb = cell.get()?;
-                            rb.take().map(|(bid, ptr)| (bid, ptr, $bsize))
-                        })
+                    fn peek() -> ::core::option::Option<(u16, ::core::ptr::NonNull<u8>, u32)> {
+                        RING.with(|cell| cell.get()?.peek())
+                    }
+                    fn commit(n: u32) -> bool {
+                        with_ring(|rb| rb.commit(n))
                     }
                     fn recycle(bid: u16) {
                         with_ring(|rb| rb.recycle_bid(bid));
                     }
+                    let provider = $crate::io_driver::BufRingProvider { peek, commit };
                     RING.with(|cell| {
                         if cell.get().is_some() {
                             $crate::io_driver::reinstall_buf_ring(
-                                ring, $bgid, take, $bsize, stringify!($name),
+                                ring, $bgid, provider, $bsize, stringify!($name),
                             );
                         } else {
-                            let rb = $crate::io_driver::install_buf_ring::<$bsize, $rsize, $psize>(
-                                ring, $bgid, take,
-                            )
-                            .expect("buf ring init failed");
+                            let rb = $crate::io_driver::install_buf_ring::<
+                                $bsize, $rsize, $psize, $mleft,
+                            >(ring, $bgid, provider)
+                            .unwrap_or_else(|e| panic!(
+                                concat!("buf ring `", stringify!($name), "` init failed: {}"),
+                                e,
+                            ));
                             // Checked empty just above.
                             let _ = cell.set(rb);
                         }
@@ -410,13 +479,20 @@ macro_rules! define_buf_ring {
 
                 fn make_buffer(
                     bid: u16,
+                    offset: u32,
                     len: usize,
                 ) -> $crate::io_driver::BorrowedBuffer<Self> {
+                    assert!(
+                        offset as usize + len <= $bsize,
+                        "{len} bytes at {offset} overrun a {}-byte buffer",
+                        $bsize,
+                    );
                     with_ring(|rb| {
                         let ptr = rb.ptr_for_bid(bid).expect("invalid bid");
+                        // SAFETY: in bounds of the buffer, checked above.
                         unsafe {
                             $crate::io_driver::BorrowedBuffer::from_raw_parts(
-                                ptr, len, bid,
+                                ptr.add(offset as usize), len, bid,
                             )
                         }
                     })
@@ -426,8 +502,8 @@ macro_rules! define_buf_ring {
                     with_ring(|rb| rb.release(bid, len));
                 }
 
-                fn consumed(bid: u16, result: i32) {
-                    with_ring(|rb| rb.consumed(bid, result));
+                fn consumed(bid: u16, result: i32, flags: u32) -> u32 {
+                    with_ring(|rb| rb.consumed(bid, result, flags))
                 }
 
                 fn slot(bid: u16) -> ::core::ptr::NonNull<$crate::__private::SlotRef> {

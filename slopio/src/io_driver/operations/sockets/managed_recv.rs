@@ -58,7 +58,7 @@ impl<S: BufRingSpec> ManagedRecv<S> {
         }
         let len = event.result as usize;
         let buffer_id = buffer_select(event.flags).unwrap();
-        Ok(Some(S::make_buffer(buffer_id, len)))
+        Ok(Some(S::make_buffer(buffer_id, event.buf_offset, len)))
     }
 }
 

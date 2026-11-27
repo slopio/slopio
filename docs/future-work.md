@@ -84,7 +84,6 @@ The design question is the API: a chain is only safe if every buffer in it stays
 - **Graceful shutdown.** The shutdown flag is observed by `repeat` and `retry`, but a task parked on I/O at exit is leaked, and nothing drains in-flight connections. A proper design needs a per-worker drain phase, probably driven by a `MSG_RING` broadcast, before the rings are torn down.
 - **Timeouts on socket operations.** Today a deadline is `select` against a `Sleep`. io_uring has linked timeouts, `IORING_OP_LINK_TIMEOUT`, which cancel the operation in the kernel without a second future. Cheaper, and cancellation-safe by construction.
 - **N-ary `select` and `join`.** Both are binary today. A macro or a const-generic version over a tuple of futures, following the same rule as the existing combinators: re-read readiness on every poll, never count wakeups.
-- **Incremental buffer consumption.** `IORING_CQE_F_BUF_MORE` (kernel 6.12) lets a multishot receive fill a large ring buffer across several completions instead of consuming one buffer per completion. Fewer, larger buffers for streaming workloads, at the cost of tracking the offset within a buffer.
 - **NUMA monitoring.** A `numastat`-style per-node view of the process's memory in telemetry, once NUMA placement exists to be monitored.
 
 ## The order and the measurements

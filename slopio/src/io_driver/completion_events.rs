@@ -11,6 +11,10 @@ use super::{
 pub(crate) struct CQEData {
     pub result: i32,
     pub flags: u32,
+    /// Where the completion's bytes start in its provided buffer: zero, unless
+    /// an incremental ring's buffer is shared. Set by the driver as it
+    /// accounts the buffer.
+    pub buf_offset: u32,
 }
 
 #[derive(Debug)]
@@ -78,7 +82,11 @@ impl CompletionEvent {
             }
             TAG_IO => {
                 let ud = UserData::from_bits(raw);
-                let data = CQEData { result, flags };
+                let data = CQEData {
+                    result,
+                    flags,
+                    buf_offset: 0,
+                };
                 let event = match ud.io_kind() {
                     IO_REPLY_SIGNAL => Event::ReplySignal { status: data.result },
                     kind /* IO_MULTI or IO_SINGLE */ => {
@@ -160,6 +168,7 @@ pub(crate) fn process_single(op_state: &mut SingleOpState, data: CQEData) -> Sin
             let ended = SingleOpState::Ended(OpMetadata {
                 result: data.result,
                 flags: data.flags,
+                buf_offset: data.buf_offset,
             });
             // The waker is moved out, not cloned: the state it leaves is over.
             let SingleOpState::Sent(waker) = std::mem::replace(op_state, ended) else {
@@ -187,6 +196,7 @@ pub(crate) fn process_single(op_state: &mut SingleOpState, data: CQEData) -> Sin
             let ended = SingleOpState::Ended(OpMetadata {
                 result: *result,
                 flags: data.flags,
+                buf_offset: 0,
             });
             let SingleOpState::Notif { waker, .. } = std::mem::replace(op_state, ended) else {
                 unreachable!()

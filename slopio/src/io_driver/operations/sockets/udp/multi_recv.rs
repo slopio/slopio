@@ -106,6 +106,13 @@ impl<S: BufRingSpec, O: UdpSocketOwner> UdpMultiRecv<S, O, DEFAULT_QUEUE_SIZE> {
 
 impl<S: BufRingSpec, O: UdpSocketOwner, const QUEUE_SIZE: usize> UdpMultiRecv<S, O, QUEUE_SIZE> {
     pub fn with_queue_size(socket: O) -> Self {
+        const {
+            assert!(
+                S::MIN_LEFT == 0,
+                "an incremental ring cuts a datagram short when it lands at the end of a \
+                 buffer: receive datagrams from a ring of whole buffers"
+            );
+        }
         Self {
             id: None,
             socket: Some(socket),
@@ -185,7 +192,7 @@ impl<S: BufRingSpec, O: UdpSocketOwner, const QUEUE_SIZE: usize> UdpMultiRecv<S,
         let Some(bid) = buffer_select(event.flags) else {
             return Ok(None);
         };
-        let buffer = S::make_buffer(bid, len);
+        let buffer = S::make_buffer(bid, event.buf_offset, len);
 
         let Ok(parsed) = RecvMsgOut::parse(
             buffer.as_ref(),

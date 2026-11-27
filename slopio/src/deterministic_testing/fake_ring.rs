@@ -13,7 +13,7 @@ use std::time::SystemTime;
 
 use io_uring::{opcode, squeue};
 
-use crate::io_driver::BufRingTake;
+use crate::io_driver::BufRingProvider;
 
 use super::actor::{Actor, ActorCx, Effect, ReadReply, WriteReply};
 use super::clock::{self, Nanos};
@@ -22,8 +22,8 @@ use super::files::Files;
 use super::journal::{Answer, Entry as Logged, Event, Journal};
 use super::scenario::{Batch, Delay, Entry, Flow, Scenario, Scripted, SplitMix64, Step, Trigger};
 use super::sqe::{
-    IORING_ACCEPT_MULTISHOT, IORING_CQE_BUFFER_SHIFT, IORING_CQE_F_BUFFER, IORING_CQE_F_MORE,
-    IORING_RECV_MULTISHOT, Sqe,
+    IORING_ACCEPT_MULTISHOT, IORING_CQE_BUFFER_SHIFT, IORING_CQE_F_BUF_MORE, IORING_CQE_F_BUFFER,
+    IORING_CQE_F_MORE, IORING_RECV_MULTISHOT, Sqe,
 };
 use super::timeline::{Item, Outcome, Pending, Source, Timeline};
 use super::virtual_clock::VirtualClock;
@@ -379,7 +379,7 @@ fn open_actor(state: &mut FakeRingState, fd: RawFd, now: Nanos) {
 fn serve_actor(
     state: &mut FakeRingState,
     pending: Pending,
-    group: Option<(BufRingTake, u32)>,
+    group: Option<(BufRingProvider, u32)>,
     now: Nanos,
 ) {
     open_actor(state, pending.sqe.fd, now);
@@ -459,15 +459,20 @@ fn serve_write(state: &mut FakeRingState, pending: Pending, now: Nanos) {
 fn serve_read(
     state: &mut FakeRingState,
     pending: Pending,
-    group: Option<(BufRingTake, u32)>,
+    group: Option<(BufRingProvider, u32)>,
     now: Nanos,
 ) {
     let sqe = pending.sqe;
     let fd = sqe.fd;
     let multishot = is_multishot(&sqe);
     let peek = is_peek(&sqe) && !multishot;
+    // What the buffer at the head has room for: all of it, unless an
+    // incremental ring is part way through it. A dry ring answers with its
+    // buffer size, and the delivery then finds no buffer.
     let max = match group {
-        Some((_, capacity)) if sqe.uses_buffer_select() => capacity as usize,
+        Some((provider, capacity)) if sqe.uses_buffer_select() => {
+            (provider.peek)().map_or(capacity, |(_, _, room)| room) as usize
+        }
         _ => sqe.len as usize,
     };
     loop {
@@ -524,7 +529,7 @@ fn serve_read(
                 // A peek leaves the bytes where they were: not delivered, so not recorded.
                 let mut seen = HashMap::new();
                 let record = if peek { &mut seen } else { &mut state.read };
-                let provider = group.map(|(take, _)| take);
+                let provider = group.map(|(provider, _)| provider);
                 match deliver(sqe, provider, record, |_| bytes.clone()) {
                     None => {
                         // The socket keeps what no buffer could take.
@@ -740,7 +745,7 @@ unsafe fn gather(iov: *const libc::iovec, count: usize) -> Vec<u8> {
 fn complete_outcome(
     sqe: Sqe,
     outcome: Outcome,
-    provider: Option<BufRingTake>,
+    provider: Option<BufRingProvider>,
     read: &mut HashMap<RawFd, Vec<Vec<u8>>>,
     written: &mut HashMap<RawFd, Vec<Vec<u8>>>,
     scenario: &mut Scenario,
@@ -859,16 +864,17 @@ fn dry(sqe: Sqe) -> Completion {
 }
 
 /// Write the bytes `chunk` picks into the op's buffer, record them against the
-/// descriptor, and complete with their count. `chunk` is told the buffer's
-/// capacity; `None` if the op draws from a ring with no buffer left.
+/// descriptor, and complete with their count. `chunk` is told how much the
+/// buffer has room for — what is left of it, on an incremental ring part way
+/// through it; `None` if the op draws from a ring with no buffer left.
 fn deliver(
     sqe: Sqe,
-    provider: Option<BufRingTake>,
+    provider: Option<BufRingProvider>,
     read: &mut HashMap<RawFd, Vec<Vec<u8>>>,
     chunk: impl FnOnce(usize) -> Vec<u8>,
 ) -> Option<Completion> {
     if sqe.uses_buffer_select() {
-        let take = provider.unwrap_or_else(|| {
+        let provider = provider.unwrap_or_else(|| {
             panic!(
                 "user_data {:#x} draws from buffer group {}, which no registered ring \
                  provides — was the spec passed to the entry point?",
@@ -877,18 +883,18 @@ fn deliver(
         });
         // Every buffer handed out and none recycled. A real ring says the same,
         // and a leaked `BorrowedBuffer` is how a test gets here.
-        let (bid, ptr, capacity) = take()?;
+        let (bid, ptr, capacity) = (provider.peek)()?;
         let bytes = chunk(capacity as usize);
 
         assert!(
             bytes.len() <= capacity as usize,
-            "user_data {:#x}: {} bytes declared for one completion, into a {}-byte \
-             buffer from group {}. A completion cannot exceed its buffer — declare \
+            "user_data {:#x}: {} bytes declared for one completion, into a buffer from \
+             group {} with room for {}. A completion cannot exceed its buffer — declare \
              the split, since how the payload divides is what the reader sees.",
             sqe.user_data,
             bytes.len(),
-            capacity,
             sqe.buf_group,
+            capacity,
         );
 
         let n = bytes.len();
@@ -901,12 +907,16 @@ fn deliver(
                 std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.as_ptr(), n);
             }
         }
+        // The buffer leaves the ring now, or stays at its head for more.
+        let more = (provider.commit)(n as u32);
         Some(Completion {
             user_data: sqe.user_data,
             result: n as i32,
             // Which buffer the data landed in. The driver reads it back
             // with `cqueue::buffer_select`.
-            flags: IORING_CQE_F_BUFFER | ((bid as u32) << IORING_CQE_BUFFER_SHIFT),
+            flags: IORING_CQE_F_BUFFER
+                | ((bid as u32) << IORING_CQE_BUFFER_SHIFT)
+                | if more { IORING_CQE_F_BUF_MORE } else { 0 },
         })
     } else {
         assert!(
@@ -1099,7 +1109,7 @@ struct FakeRingState {
     /// What `statx` would say of each open file, kept up as it is written.
     files: Files,
     /// Registered buffer rings, by group id, with the size of their buffers.
-    buf_rings: Vec<(u16, BufRingTake, u32)>,
+    buf_rings: Vec<(u16, BufRingProvider, u32)>,
     /// Descriptors whose far end is an actor.
     actors: HashMap<RawFd, ActorSlot>,
     /// Bytes an actor handed over for a read that no buffer could take, served
@@ -1389,8 +1399,11 @@ impl FakeRingHandle {
     /// Called from a spec's `init` when the runtime starts on a simulated ring.
     /// Without it the simulator has no way to reach the buffers a
     /// `BUFFER_SELECT` op draws from.
-    pub fn register_buf_ring(&self, bgid: u16, take: BufRingTake, capacity: u32) {
-        self.0.borrow_mut().buf_rings.push((bgid, take, capacity));
+    pub fn register_buf_ring(&self, bgid: u16, provider: BufRingProvider, capacity: u32) {
+        self.0
+            .borrow_mut()
+            .buf_rings
+            .push((bgid, provider, capacity));
     }
 
     /// The clock this ring advances, if it was built with
@@ -1790,7 +1803,7 @@ impl FakeRing {
                                 .buf_rings
                                 .iter()
                                 .find(|(bgid, ..)| *bgid == sqe.buf_group)
-                                .map(|&(_, take, capacity)| (take, capacity))
+                                .map(|&(_, provider, capacity)| (provider, capacity))
                         })
                         .flatten();
                     if matches!(pending.outcome, Outcome::Actor) {
@@ -1811,7 +1824,7 @@ impl FakeRing {
                     let source = std::mem::replace(&mut pending.source, Source::Default);
                     // Resolved before the calls below so no borrow of `state` is
                     // held across them.
-                    let provider = group.map(|(take, _)| take);
+                    let provider = group.map(|(provider, _)| provider);
 
                     // Everything the scenario declared to land in this drain,
                     // and what the op has left afterwards.

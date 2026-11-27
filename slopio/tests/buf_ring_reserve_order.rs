@@ -10,7 +10,8 @@ type Ring = RingBuffer<4096, 2, 8>;
 fn consume(ring: &Ring, n: usize) -> Vec<u16> {
     (0..n)
         .map(|_| {
-            let (bid, _) = ring.take().expect("a published buffer");
+            let (bid, ..) = ring.peek().expect("a published buffer");
+            ring.commit(4096);
             ring.note_consumed();
             bid
         })

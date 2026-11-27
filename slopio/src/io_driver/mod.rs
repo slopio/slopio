@@ -46,7 +46,7 @@ pub(crate) use user_data::{
 pub use message::{Endpoint, ErasedMessage, Header, Message};
 
 pub use buf_ring::{
-    BorrowedBuffer, BufRingSet, BufRingSpec, BufRingTake, BufRingUsage, install_buf_ring,
+    BorrowedBuffer, BufRingProvider, BufRingSet, BufRingSpec, BufRingUsage, install_buf_ring,
     reinstall_buf_ring, reset_buf_ring,
 };
 pub use fixed_buf_pool::{FixedSendBufPool, PooledBuf, SLAB_BUF_INDEX};
@@ -58,8 +58,9 @@ pub const DEFAULT_QUEUE_SIZE: usize = 32;
 /// thread-local keyed by the spec type.
 #[derive(Clone, Copy)]
 pub(crate) struct BufRingHooks {
-    /// A CQE carried one of the ring's buffers: `(bid, result)`.
-    pub consumed: fn(u16, i32),
+    /// A CQE carried one of the ring's buffers: `(bid, result, flags)`, and
+    /// where in the buffer its bytes start comes back.
+    pub consumed: fn(u16, i32, u32) -> u32,
     /// Move reserve buffers into the ring's holes.
     pub refill: fn(),
     /// Give back bytes a completion delivered: `(bid, len)`.
@@ -155,6 +156,8 @@ struct MsgInbox {
 pub(crate) struct MultishotCompletionEvent {
     pub result: i32,
     pub flags: u32,
+    /// Where the completion's bytes start in its provided buffer.
+    pub buf_offset: u32,
 }
 
 #[derive(Debug)]
@@ -476,14 +479,17 @@ impl IODriver {
         self.shutting_down.get()
     }
 
-    fn process_cqe(&self, completion_event: CompletionEvent) {
+    fn process_cqe(&self, mut completion_event: CompletionEvent) {
         let index = completion_event.slab_index;
         let ring = completion_event.ring;
-        // The one place a consumed buffer is counted, whatever state the slot is in.
-        if let Event::MultiShot(data) | Event::SingleShot(data) = &completion_event.event
+        // The one place a consumed buffer is counted, whatever state the slot
+        // is in, and in the order the kernel posted the completions: that order
+        // is what places each one's bytes in a shared buffer.
+        if let Event::MultiShot(data) | Event::SingleShot(data) = &mut completion_event.event
             && let Some(bid) = io_uring::cqueue::buffer_select(data.flags)
         {
-            (self.buf_ring_hooks(ring as u16).consumed)(bid, data.result);
+            data.buf_offset =
+                (self.buf_ring_hooks(ring as u16).consumed)(bid, data.result, data.flags);
         }
         match completion_event.event {
             Event::MultiShot(cqe_data) => {
@@ -495,6 +501,7 @@ impl IODriver {
                     MultishotCompletionEvent {
                         result: cqe_data.result,
                         flags: cqe_data.flags,
+                        buf_offset: cqe_data.buf_offset,
                     },
                     UserData::token(index as u64, ring as u16),
                 ) {
@@ -1655,6 +1662,8 @@ pub struct OpMetadata {
     pub result: i32,
     #[allow(dead_code)]
     pub flags: u32,
+    /// Where the completion's bytes start in its provided buffer.
+    pub buf_offset: u32,
 }
 
 struct CancelKeepalive(#[allow(dead_code)] Box<dyn std::any::Any>);
