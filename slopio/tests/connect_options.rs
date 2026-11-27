@@ -53,8 +53,8 @@ fn connect_opt_out_of_defaults() {
     let acceptor = std::thread::spawn(move || listener.accept().unwrap());
 
     main_thread(async move {
-        let socket = connect_tcp(addr)
-            .nonblocking(false)
+        // SAFETY: nothing receives from this socket.
+        let socket = unsafe { connect_tcp(addr).blocking() }
             .nodelay(false)
             .await
             .unwrap();

@@ -14,12 +14,13 @@ use crate::io_driver::operations::OneshotToken;
 use super::SocketWrapper;
 
 /// Connect to `addr`. Defaults: non-blocking fd, `TCP_NODELAY` on. Both are
-/// adjustable through the builder methods before the first `.await`.
+/// adjustable through the builder methods before the first `.await`; a
+/// blocking fd only through the unsafe [`ConnectTcp::blocking`].
 pub fn connect_tcp(addr: SocketAddr) -> ConnectTcp {
     ConnectTcp {
         addr,
         nodelay: true,
-        nonblocking: true,
+        blocking: false,
         socket: None,
         addr_storage: None,
         token: None,
@@ -34,7 +35,7 @@ struct AddrStorage {
 pub struct ConnectTcp {
     addr: SocketAddr,
     nodelay: bool,
-    nonblocking: bool,
+    blocking: bool,
     socket: Option<SocketWrapper>,
     addr_storage: Option<Box<AddrStorage>>,
     token: Option<OneshotToken>,
@@ -47,15 +48,23 @@ impl ConnectTcp {
         self
     }
 
-    /// `SOCK_NONBLOCK` on the connected socket. Default: on.
-    pub fn nonblocking(mut self, on: bool) -> Self {
-        self.nonblocking = on;
+    /// Leave `SOCK_NONBLOCK` off the connected socket.
+    ///
+    /// # Safety
+    ///
+    /// The kernel may run an operation on a blocking socket in its worker
+    /// threads (io-wq), and a receive there takes the whole head buffer of an
+    /// incremental ring and can complete out of order: the ring's accounting
+    /// would then hand out a buffer the kernel still writes into. The caller
+    /// must never receive from this socket through an incremental ring.
+    pub unsafe fn blocking(mut self) -> Self {
+        self.blocking = true;
         self
     }
 
     fn submit(&mut self) -> io::Result<()> {
         let mut ty = libc::SOCK_CLOEXEC;
-        if self.nonblocking {
+        if !self.blocking {
             ty |= libc::SOCK_NONBLOCK;
         }
         let fd = crate::io_driver::sys::tcp_socket(&self.addr, ty)?;

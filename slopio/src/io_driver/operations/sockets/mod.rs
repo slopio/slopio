@@ -68,7 +68,9 @@ pub struct SocketWrapper {
 ///
 /// The wrapper takes ownership: `fd` must be an open socket that nothing
 /// else will close; the fd is closed when the wrapper and every operation
-/// prepared on it are gone.
+/// prepared on it are gone. If `fd` is blocking, the caller must never
+/// receive from it through an incremental ring, for the reason given on
+/// [`ConnectTcp::blocking`](crate::io_driver::operations::sockets::connect::ConnectTcp::blocking).
 impl std::os::fd::FromRawFd for SocketWrapper {
     unsafe fn from_raw_fd(fd: std::os::fd::RawFd) -> Self {
         Self::from_fd(fd)
