@@ -47,9 +47,9 @@ impl<S: BufRingSpec> ManagedRecv<S> {
 
     fn parse_completion(&self, event: OpMetadata) -> std::io::Result<Option<BorrowedBuffer<S>>> {
         if event.result <= 0 {
-            // The flag alone says a buffer was consumed, whatever the result.
+            // The flag alone says a buffer was consumed; give back what it delivered.
             if let Some(bid) = buffer_select(event.flags) {
-                S::recycle_bid(bid);
+                S::release(bid, event.result.max(0) as u32);
             }
             if event.result == 0 {
                 return Ok(None);

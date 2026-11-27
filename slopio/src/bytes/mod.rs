@@ -298,13 +298,16 @@ impl<S: BufRingSpec> From<BorrowedBuffer<S>> for Bytes {
     fn from(buf: BorrowedBuffer<S>) -> Self {
         let (ptr, len, bid) = buf.into_raw_parts();
         if len == 0 {
-            S::recycle_bid(bid);
+            // It held nothing, so there is nothing to hand over or give back.
             return Self::new();
         }
+        // The buffer's bytes become one view.
+        let slot = S::slot(bid);
+        unsafe { slot.as_ref() }.reweigh(len as u32, 1);
         Self {
             ptr,
             len,
-            origin: Origin::ring::<S>(bid),
+            origin: Origin::ring(slot),
         }
     }
 }

@@ -100,18 +100,24 @@ pub trait BufRingSpec: 'static + Sized {
     fn init(ring: RingHandle<'_>);
 
     /// Construct a typed `BorrowedBuffer<Self>` from a completion-event
-    /// `(bid, len)` pair. The returned buffer recycles to this spec's ring
-    /// on drop.
+    /// `(bid, len)` pair. The returned buffer gives its bytes back to this
+    /// spec's ring on drop.
     fn make_buffer(bid: u16, len: usize) -> BorrowedBuffer<Self>;
 
-    /// Recycle buffer `bid` back to this spec's ring, without holding a
-    /// `BorrowedBuffer`. Used by cancel-cleanup paths and by `Drop`.
-    fn recycle_bid(bid: u16);
+    /// Give back `len` bytes of buffer `bid` that a completion delivered,
+    /// without holding a `BorrowedBuffer`: a completion that is discarded
+    /// rather than turned into one. The buffer goes back to the ring once
+    /// nothing is owed on it.
+    fn release(bid: u16, len: u32);
 
-    /// Account one buffer consumed by the kernel. Called by the driver, once
-    /// per completion that carries a buffer.
+    /// Account a completion that carried buffer `bid`. Called by the driver,
+    /// once per such completion, before anything else looks at it.
     #[doc(hidden)]
-    fn note_consumed();
+    fn consumed(bid: u16, result: i32);
+
+    /// What is owed on buffer `bid`, for a view that erases the spec.
+    #[doc(hidden)]
+    fn slot(bid: u16) -> NonNull<crate::buf_ring_memory::SlotRef>;
 
     /// Move reserve buffers into the ring's free entries. Called by the driver
     /// before it submits.
@@ -213,7 +219,7 @@ unsafe impl<S: BufRingSpec> crate::io_driver::operations::IoBuf for BorrowedBuff
 
 impl<S: BufRingSpec> Drop for BorrowedBuffer<S> {
     fn drop(&mut self) {
-        S::recycle_bid(self.bid);
+        S::release(self.bid, self.len as u32);
     }
 }
 
@@ -240,9 +246,9 @@ pub trait BufRingSet {
 
 fn hooks<S: BufRingSpec>() -> BufRingHooks {
     BufRingHooks {
-        consumed: S::note_consumed,
+        consumed: S::consumed,
         refill: S::refill,
-        recycle: S::recycle_bid,
+        release: S::release,
     }
 }
 
@@ -382,20 +388,24 @@ macro_rules! define_buf_ring {
                             rb.take().map(|(bid, ptr)| (bid, ptr, $bsize))
                         })
                     }
+                    fn recycle(bid: u16) {
+                        with_ring(|rb| rb.recycle_bid(bid));
+                    }
                     RING.with(|cell| {
                         if cell.get().is_some() {
                             $crate::io_driver::reinstall_buf_ring(
                                 ring, $bgid, take, $bsize, stringify!($name),
                             );
-                            return;
+                        } else {
+                            let rb = $crate::io_driver::install_buf_ring::<$bsize, $rsize, $psize>(
+                                ring, $bgid, take,
+                            )
+                            .expect("buf ring init failed");
+                            // Checked empty just above.
+                            let _ = cell.set(rb);
                         }
-                        let rb = $crate::io_driver::install_buf_ring::<$bsize, $rsize, $psize>(
-                            ring, $bgid, take,
-                        )
-                        .expect("buf ring init failed");
-                        // Checked empty just above.
-                        let _ = cell.set(rb);
                     });
+                    with_ring(|rb| rb.register_recycler(recycle));
                 }
 
                 fn make_buffer(
@@ -412,12 +422,16 @@ macro_rules! define_buf_ring {
                     })
                 }
 
-                fn recycle_bid(bid: u16) {
-                    with_ring(|rb| rb.recycle_bid(bid));
+                fn release(bid: u16, len: u32) {
+                    with_ring(|rb| rb.release(bid, len));
                 }
 
-                fn note_consumed() {
-                    with_ring(|rb| rb.note_consumed());
+                fn consumed(bid: u16, result: i32) {
+                    with_ring(|rb| rb.consumed(bid, result));
+                }
+
+                fn slot(bid: u16) -> ::core::ptr::NonNull<$crate::__private::SlotRef> {
+                    with_ring(|rb| rb.slot(bid))
                 }
 
                 fn refill() {

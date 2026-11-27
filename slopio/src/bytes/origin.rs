@@ -1,11 +1,10 @@
 //! Who owns the memory behind a view, and how its references are counted.
 
 use std::alloc::{self, Layout};
-use std::any::TypeId;
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::ptr::{self, NonNull};
 
-use crate::io_driver::BufRingSpec;
+use crate::buf_ring_memory::{SlotRef, recycle_slot};
 
 /// Null for static memory, a `Header` for a heap block, a `SlotRef` tagged with
 /// `RING_TAG` for a buffer-ring slot.
@@ -22,24 +21,6 @@ struct Header {
 }
 
 const DATA_OFFSET: usize = size_of::<Header>();
-
-/// Reference count of one ring slot; 8-aligned so the low bit is free for the tag.
-#[repr(C, align(8))]
-struct SlotRef {
-    refs: Cell<u32>,
-    bid: u16,
-    bgid: u8,
-}
-
-struct RingRefs {
-    spec: TypeId,
-    slots: Box<[SlotRef]>,
-    recycle: fn(u16),
-}
-
-thread_local! {
-    static RINGS: [RefCell<Option<RingRefs>>; 4] = const { [const { RefCell::new(None) }; 4] };
-}
 
 enum Kind {
     Static,
@@ -73,47 +54,10 @@ impl Origin {
         (Origin(header.as_ptr().cast()), data_of(header))
     }
 
-    /// The first reference to slot `bid` of ring `S`, which the caller took off a completion.
-    pub(super) fn ring<S: BufRingSpec>(bid: u16) -> Origin {
-        RINGS.with(|rings| {
-            let mut entry = rings
-                .get(S::BGID as usize)
-                .expect("bgid must be below 4")
-                .borrow_mut();
-            let refs = match &mut *entry {
-                Some(refs) if refs.spec == TypeId::of::<S>() => refs,
-                other => {
-                    // Another spec had this bgid on this thread; none of its slots may still be viewed.
-                    if let Some(old) = other {
-                        assert!(
-                            old.slots.iter().all(|slot| slot.refs.get() == 0),
-                            "bgid {} reused while a view still holds one of its slots",
-                            S::BGID,
-                        );
-                    }
-                    other.insert(RingRefs {
-                        spec: TypeId::of::<S>(),
-                        slots: (0..S::POOL_SIZE)
-                            .map(|bid| SlotRef {
-                                refs: Cell::new(0),
-                                bid: bid as u16,
-                                bgid: S::BGID as u8,
-                            })
-                            .collect(),
-                        recycle: S::recycle_bid,
-                    })
-                }
-            };
-            let slot = &refs.slots[bid as usize];
-            debug_assert_eq!(slot.refs.get(), 0, "slot {bid} handed out twice");
-            slot.refs.set(1);
-            Origin(
-                ptr::from_ref(slot)
-                    .cast_mut()
-                    .cast::<()>()
-                    .map_addr(|a| a | RING_TAG),
-            )
-        })
+    /// A view on a buffer-ring slot. The caller has already counted it on the
+    /// slot: one view weighs one.
+    pub(super) fn ring(slot: NonNull<SlotRef>) -> Origin {
+        Origin(slot.as_ptr().cast::<()>().map_addr(|a| a | RING_TAG))
     }
 
     fn kind(self) -> Kind {
@@ -138,13 +82,7 @@ impl Origin {
                 }
                 refs.set(refs.get() + 1);
             }
-            Kind::Ring(s) => {
-                let refs = unsafe { &s.as_ref().refs };
-                if refs.get() == u32::MAX {
-                    std::process::abort();
-                }
-                refs.set(refs.get() + 1);
-            }
+            Kind::Ring(s) => unsafe { s.as_ref() }.hold(1),
         }
     }
 
@@ -164,10 +102,8 @@ impl Origin {
             }
             Kind::Ring(s) => {
                 let slot = unsafe { s.as_ref() };
-                let left = slot.refs.get() - 1;
-                slot.refs.set(left);
-                if left == 0 {
-                    recycle(slot.bgid, slot.bid);
+                if slot.let_go(1) {
+                    recycle_slot(slot);
                 }
             }
         }
@@ -177,7 +113,9 @@ impl Origin {
         match self.kind() {
             Kind::Static => false,
             Kind::Heap(h) => unsafe { h.as_ref() }.refs.get() == 1,
-            Kind::Ring(s) => unsafe { s.as_ref() }.refs.get() == 1,
+            // Nothing else owes on the buffer: no other view, no completion
+            // that has not been turned into one, and the kernel done with it.
+            Kind::Ring(s) => unsafe { s.as_ref() }.pending() == 1,
         }
     }
 
@@ -213,15 +151,4 @@ impl Origin {
 
 fn data_of(header: NonNull<Header>) -> NonNull<u8> {
     unsafe { header.cast::<u8>().add(DATA_OFFSET) }
-}
-
-fn recycle(bgid: u8, bid: u16) {
-    let recycle = RINGS.with(|rings| {
-        rings[bgid as usize]
-            .borrow()
-            .as_ref()
-            .expect("a ring slot outlived its table")
-            .recycle
-    });
-    recycle(bid);
 }

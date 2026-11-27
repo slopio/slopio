@@ -58,12 +58,12 @@ pub const DEFAULT_QUEUE_SIZE: usize = 32;
 /// thread-local keyed by the spec type.
 #[derive(Clone, Copy)]
 pub(crate) struct BufRingHooks {
-    /// A CQE carried one of the ring's buffers.
-    pub consumed: fn(),
+    /// A CQE carried one of the ring's buffers: `(bid, result)`.
+    pub consumed: fn(u16, i32),
     /// Move reserve buffers into the ring's holes.
     pub refill: fn(),
-    /// Give a buffer back.
-    pub recycle: fn(u16),
+    /// Give back bytes a completion delivered: `(bid, len)`.
+    pub release: fn(u16, u32),
 }
 
 pub struct IODriver {
@@ -73,7 +73,7 @@ pub struct IODriver {
     shutting_down: Cell<bool>,
     /// Installed buffer rings, indexed by bgid — the ring bits of a CQE's
     /// `user_data`. Consumption is accounted here on every `F_BUFFER` CQE;
-    /// `recycle` is the cancel-path fallback, where the spec type is erased.
+    /// `release` is the cancel-path fallback, where the spec type is erased.
     buf_rings: UnsafeCell<[Option<BufRingHooks>; UserData::MAX_RINGS as usize]>,
     /// Shared, process-wide registry of every worker's ring/event fds. Used
     /// to target MSG_RING at peer rings. `None` under `main_thread`.
@@ -481,9 +481,9 @@ impl IODriver {
         let ring = completion_event.ring;
         // The one place a consumed buffer is counted, whatever state the slot is in.
         if let Event::MultiShot(data) | Event::SingleShot(data) = &completion_event.event
-            && io_uring::cqueue::buffer_select(data.flags).is_some()
+            && let Some(bid) = io_uring::cqueue::buffer_select(data.flags)
         {
-            (self.buf_ring_hooks(ring as u16).consumed)();
+            (self.buf_ring_hooks(ring as u16).consumed)(bid, data.result);
         }
         match completion_event.event {
             Event::MultiShot(cqe_data) => {
@@ -512,8 +512,12 @@ impl IODriver {
                     MultiProcessResult::AcceptCancelComplete => {
                         slab.remove_raw(index);
                     }
-                    MultiProcessResult::CancelledRecycling { buffer_id, bgid } => {
-                        self.recycle_by_bgid(bgid, buffer_id);
+                    MultiProcessResult::CancelledRecycling {
+                        buffer_id,
+                        bgid,
+                        len,
+                    } => {
+                        self.release_by_bgid(bgid, buffer_id, len);
                         // Check if cancel is now complete
                         if let MultiOpState::Cancelled { last_cqe, .. } = slab_entry
                             && *last_cqe
@@ -550,8 +554,8 @@ impl IODriver {
                     SingleProcessResult::InvalidState(msg) => {
                         panic!("single-shot slot {index}: {msg}")
                     }
-                    SingleProcessResult::CancelledRecycling { id, bgid } => {
-                        self.recycle_by_bgid(bgid, id);
+                    SingleProcessResult::CancelledRecycling { id, bgid, len } => {
+                        self.release_by_bgid(bgid, id, len);
                         slab.remove_raw(index);
                     }
                 }
@@ -632,10 +636,10 @@ impl IODriver {
             .unwrap_or_else(|| panic!("no buffer ring installed for bgid {bgid}"))
     }
 
-    /// Recycle buffer `bid` back to the ring identified by `bgid`. Used by
+    /// Give back `len` bytes of buffer `bid` to the ring identified by `bgid`. Used by
     /// cancel cleanup, which doesn't carry the spec type through the slab.
-    pub(crate) fn recycle_by_bgid(&self, bgid: u16, bid: u16) {
-        (self.buf_ring_hooks(bgid).recycle)(bid);
+    pub(crate) fn release_by_bgid(&self, bgid: u16, bid: u16, len: u32) {
+        (self.buf_ring_hooks(bgid).release)(bid, len);
     }
 
     /// Top every ring up from its reserve, right before the kernel gets to run.
@@ -1384,7 +1388,7 @@ impl IODriver {
             let meta = *meta;
             slab.remove(&token);
             if let (Some(bgid), Some(bid)) = (bgid, io_uring::cqueue::buffer_select(meta.flags)) {
-                self.recycle_by_bgid(bgid, bid);
+                self.release_by_bgid(bgid, bid, meta.result.max(0) as u32);
             }
             return;
         }
@@ -1582,7 +1586,7 @@ impl IODriver {
         while let Some(event) = queue.pop() {
             // The flag alone says a buffer was consumed, whatever the result.
             if let Some(buffer_id) = io_uring::cqueue::buffer_select(event.flags) {
-                self.recycle_by_bgid(bgid, buffer_id);
+                self.release_by_bgid(bgid, buffer_id, event.result.max(0) as u32);
             }
         }
     }

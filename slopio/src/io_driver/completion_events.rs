@@ -124,6 +124,8 @@ pub(crate) enum SingleProcessResult {
     CancelledRecycling {
         id: u16,
         bgid: u16,
+        /// Bytes the completion delivered into the buffer.
+        len: u32,
     },
     /// A cancelled open still produced an fd nobody will own: close it.
     CancelledFd(i32),
@@ -143,6 +145,8 @@ pub(crate) enum MultiProcessResult {
     CancelledRecycling {
         buffer_id: u16,
         bgid: u16,
+        /// Bytes the completion delivered into the buffer.
+        len: u32,
     },
     InvalidState(&'static str),
 }
@@ -213,7 +217,11 @@ pub(crate) fn process_single(op_state: &mut SingleOpState, data: CQEData) -> Sin
                 if let Some(id) = buffer_select(data.flags)
                     && let Some(bgid) = bgid
                 {
-                    SingleProcessResult::CancelledRecycling { id, bgid: *bgid }
+                    SingleProcessResult::CancelledRecycling {
+                        id,
+                        bgid: *bgid,
+                        len: data.result.max(0) as u32,
+                    }
                 } else {
                     //no buffers were taken from the ring or there was an error
                     SingleProcessResult::CancelComplete
@@ -315,17 +323,26 @@ pub(crate) fn process_multi(
                 *last_cqe = true;
             }
 
-            // Recycle buffer if the kernel consumed one
+            // Give back what the completion delivered, if it carried a buffer.
+            let len = event.result.max(0) as u32;
             let recycle = buffer_select(event.flags).map(|buffer_id| (buffer_id, *bgid));
 
             if *last_cqe {
                 if let Some((buffer_id, bgid)) = recycle {
-                    // This last CQE also had a buffer — recycle it, then signal complete
-                    return MultiProcessResult::CancelledRecycling { buffer_id, bgid };
+                    // This last CQE also had a buffer — give it back, then signal complete
+                    return MultiProcessResult::CancelledRecycling {
+                        buffer_id,
+                        bgid,
+                        len,
+                    };
                 }
                 MultiProcessResult::CancelComplete
             } else if let Some((buffer_id, bgid)) = recycle {
-                MultiProcessResult::CancelledRecycling { buffer_id, bgid }
+                MultiProcessResult::CancelledRecycling {
+                    buffer_id,
+                    bgid,
+                    len,
+                }
             } else {
                 MultiProcessResult::Queued
             }

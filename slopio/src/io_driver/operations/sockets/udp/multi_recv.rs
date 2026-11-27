@@ -173,7 +173,7 @@ impl<S: BufRingSpec, O: UdpSocketOwner, const QUEUE_SIZE: usize> UdpMultiRecv<S,
     ) -> Result<Option<UdpDatagram<S>>, CompletionError> {
         if event.result <= 0 {
             if let Some(bid) = buffer_select(event.flags) {
-                S::recycle_bid(bid);
+                S::release(bid, event.result.max(0) as u32);
             }
             if event.result == 0 {
                 return Ok(None);
@@ -258,9 +258,9 @@ impl<S: BufRingSpec, O: UdpSocketOwner, const QUEUE_SIZE: usize> Drop
 impl<S: BufRingSpec, O: UdpSocketOwner, const QUEUE_SIZE: usize> UdpMultiRecv<S, O, QUEUE_SIZE> {
     fn recycle_pending_buffers(&mut self) {
         while let Some(event) = self.reads.pop() {
-            // The flag alone says a buffer was consumed, whatever the result.
+            // The flag alone says a buffer was consumed; give back what it delivered.
             if let Some(buffer_id) = buffer_select(event.flags) {
-                S::recycle_bid(buffer_id);
+                S::release(buffer_id, event.result.max(0) as u32);
             }
         }
     }

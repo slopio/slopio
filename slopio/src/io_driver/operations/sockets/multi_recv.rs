@@ -180,7 +180,7 @@ impl<S: BufRingSpec, O: SocketOwner, const QUEUE_SIZE: usize> MultiRecv<S, O, QU
     ) -> Result<BorrowedBuffer<S>, CompletionError> {
         if event.result <= 0 {
             if let Some(bid) = buffer_select(event.flags) {
-                S::recycle_bid(bid);
+                S::release(bid, event.result.max(0) as u32);
             }
             return Err(CompletionError::from_code(event.result, event.flags));
         }
@@ -202,9 +202,9 @@ impl<S: BufRingSpec, O: SocketOwner, const QUEUE_SIZE: usize> Drop for MultiRecv
 impl<S: BufRingSpec, O: SocketOwner, const QUEUE_SIZE: usize> MultiRecv<S, O, QUEUE_SIZE> {
     fn recycle_pending_buffers(&mut self) {
         while let Some(event) = self.reads.pop() {
-            // The flag alone says a buffer was consumed, whatever the result.
+            // The flag alone says a buffer was consumed; give back what it delivered.
             if let Some(buffer_id) = buffer_select(event.flags) {
-                S::recycle_bid(buffer_id);
+                S::release(buffer_id, event.result.max(0) as u32);
             }
         }
     }

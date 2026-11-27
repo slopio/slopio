@@ -2,6 +2,7 @@ use std::{
     cell::{Cell, UnsafeCell},
     marker::PhantomData,
     mem::MaybeUninit,
+    ptr::NonNull,
     sync::atomic::Ordering,
 };
 
@@ -14,6 +15,94 @@ use io_uring::{IoUring, types::BufRingEntry};
 use crate::buf_ring_memory::{buffer::Buffer, buffer_pool::BufferPool, mapped_ring::MmapedRing};
 
 type BufferId = u16;
+
+/// What is still owed on one buffer before it can go back to its ring.
+///
+/// Every holder of the buffer counts for a weight, and gives back exactly the
+/// weight it took; the buffer is free once nothing is owed. The kernel holds
+/// the bytes it has not written yet — all of them while the buffer is
+/// published — a received [`BorrowedBuffer`](crate::io_driver::BorrowedBuffer)
+/// holds the bytes it carries, and each [`Bytes`](crate::bytes::Bytes) view on
+/// the buffer holds one.
+///
+/// 8-aligned, so a `Bytes` can keep a tag in the low bit of a pointer to it.
+#[doc(hidden)]
+#[repr(C, align(8))]
+pub struct SlotRef {
+    pending: Cell<u32>,
+    bid: u16,
+    bgid: u8,
+}
+
+impl SlotRef {
+    pub(crate) fn pending(&self) -> u32 {
+        self.pending.get()
+    }
+
+    /// A new holder of weight `n`.
+    #[inline]
+    pub(crate) fn hold(&self, n: u32) {
+        let Some(pending) = self.pending.get().checked_add(n) else {
+            std::process::abort();
+        };
+        self.pending.set(pending);
+    }
+
+    /// A holder of weight `n` lets go. True once nothing is owed any more: the
+    /// buffer is then free, and the caller recycles it.
+    #[inline]
+    pub(crate) fn let_go(&self, n: u32) -> bool {
+        if n == 0 {
+            return false;
+        }
+        let Some(left) = self.pending.get().checked_sub(n) else {
+            panic!(
+                "buffer {} of group {}: {n} given back, only {} owed. Something \
+                 gave back what it never held, or gave it back twice.",
+                self.bid,
+                self.bgid,
+                self.pending.get(),
+            );
+        };
+        self.pending.set(left);
+        left == 0
+    }
+
+    /// A holder of weight `from` becomes one of weight `to`, which is not zero.
+    #[inline]
+    pub(crate) fn reweigh(&self, from: u32, to: u32) {
+        debug_assert!(to > 0);
+        self.hold(to);
+        self.let_go(from);
+    }
+}
+
+/// How a slot reaches its ring once it is free, for a holder that kept only a
+/// pointer to the slot.
+#[derive(Clone, Copy)]
+struct Recycler {
+    /// The ring's first slot, to tell it from another ring on the same bgid.
+    slots: *const SlotRef,
+    recycle: fn(BufferId),
+}
+
+thread_local! {
+    static RECYCLERS: [Cell<Option<Recycler>>; 4] = const { [const { Cell::new(None) }; 4] };
+}
+
+/// Give a free slot back to its ring.
+pub(crate) fn recycle_slot(slot: &SlotRef) {
+    let recycler = RECYCLERS
+        .with(|rings| rings[slot.bgid as usize].get())
+        .expect("a ring slot outlived its ring");
+    let first = std::ptr::from_ref(slot).wrapping_sub(slot.bid as usize);
+    assert!(
+        std::ptr::eq(first, recycler.slots),
+        "bgid {} was taken by another ring while a view still held one of its slots",
+        slot.bgid,
+    );
+    (recycler.recycle)(slot.bid);
+}
 
 /// Flags for the anonymous mappings a buffer ring is made of.
 ///
@@ -91,6 +180,9 @@ pub struct RingBuffer<const BUFFER_SIZE: u32, const RING_SIZE: u16, const POOL_S
     in_kernel: Cell<u16>,
     /// Free buffers the ring had no room for, last released on top.
     reserve: UnsafeCell<Vec<BufferId>>,
+    /// What is owed on each buffer, by bid. A free buffer — in the ring or in
+    /// the reserve — owes `BUFFER_SIZE`, the kernel's whole share.
+    slots: Box<[SlotRef]>,
     /// How many entries have been handed out, for a ring consumed in
     /// userspace.
     ///
@@ -156,8 +248,32 @@ impl<const BUFFER_SIZE: u32, const RING_SIZE: u16, const POOL_SIZE: u32>
             id: buffer_group_id,
             in_kernel: Cell::new(RING_SIZE),
             reserve: UnsafeCell::new(Self::first_reserve()),
+            slots: (0..POOL_SIZE)
+                .map(|bid| SlotRef {
+                    pending: Cell::new(BUFFER_SIZE),
+                    bid: bid as u16,
+                    bgid: buffer_group_id as u8,
+                })
+                .collect(),
             consumed: Cell::new(0),
         })
+    }
+
+    /// Let holders that kept only a pointer to a slot give it back here, through
+    /// `recycle`, which reaches this ring by its spec. Called on every install,
+    /// since another ring may have taken the bgid on this thread in between.
+    pub fn register_recycler(&self, recycle: fn(BufferId)) {
+        RECYCLERS.with(|rings| {
+            rings[self.id as usize].set(Some(Recycler {
+                slots: self.slots.as_ptr(),
+                recycle,
+            }))
+        });
+    }
+
+    /// The slot that counts what is owed on buffer `bid`. It never moves.
+    pub fn slot(&self, bid: BufferId) -> NonNull<SlotRef> {
+        NonNull::from(&self.slots[bid as usize])
     }
 
     /// Fill every ring entry with buffers `0..RING_SIZE`, in order.
@@ -206,6 +322,16 @@ impl<const BUFFER_SIZE: u32, const RING_SIZE: u16, const POOL_SIZE: u32>
             };
         }
         Self::publish_first(ring.as_slice(), bp);
+        for slot in self.slots.iter() {
+            assert_eq!(
+                slot.pending(),
+                BUFFER_SIZE,
+                "buffer {} of group {}: free, but {} bytes owed instead of the whole buffer",
+                slot.bid,
+                self.id,
+                slot.pending(),
+            );
+        }
         *unsafe { &mut *self.reserve.get() } = Self::first_reserve();
         self.in_kernel.set(RING_SIZE);
         self.consumed.set(0);
@@ -272,6 +398,25 @@ impl<const BUFFER_SIZE: u32, const RING_SIZE: u16, const POOL_SIZE: u32>
         inner.get(bid)
     }
 
+    /// Account a completion that carried buffer `bid`, with `result`.
+    ///
+    /// The kernel is done with the buffer: it left the ring, and the kernel
+    /// gives up the bytes it did not write. The ones it wrote now belong to the
+    /// completion, until whoever ends up holding them lets them go.
+    pub fn consumed(&self, bid: BufferId, result: i32) {
+        self.note_consumed();
+        let written = (result.max(0) as u32).min(BUFFER_SIZE);
+        self.release(bid, BUFFER_SIZE - written);
+    }
+
+    /// A holder of `n` bytes of buffer `bid` lets them go; the buffer goes back
+    /// once nothing is owed on it.
+    pub fn release(&self, bid: BufferId, n: u32) {
+        if self.slots[bid as usize].let_go(n) {
+            self.recycle_bid(bid);
+        }
+    }
+
     /// Report one buffer consumed by the kernel: a completion carried its id.
     pub fn note_consumed(&self) {
         let in_kernel = self.in_kernel.get();
@@ -333,6 +478,8 @@ impl<const BUFFER_SIZE: u32, const RING_SIZE: u16, const POOL_SIZE: u32>
 
     /// [`recycle_buffer`](Self::recycle_buffer) by id, for holders that only kept the bid.
     pub fn recycle_bid(&self, bid: BufferId) {
+        // Free again: the kernel's whole share is owed once more.
+        self.slots[bid as usize].pending.set(BUFFER_SIZE);
         let pool = unsafe { &*self.buffer_pool.get() };
         let ptr = pool.get(bid).expect("invalid bid");
         let in_kernel = self.in_kernel.get();

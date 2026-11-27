@@ -37,7 +37,7 @@ use runtime::eventfd;
 /// public API; callers should not rely on items here directly.
 #[doc(hidden)]
 pub mod __private {
-    pub use crate::buf_ring_memory::RingBuffer;
+    pub use crate::buf_ring_memory::{RingBuffer, SlotRef};
     pub use io_uring::IoUring;
 }
 
