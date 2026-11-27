@@ -16,7 +16,8 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant};
 
-use io_uring::{IoUring, cqueue, opcode, types};
+use io_uring::{IoUring, cqueue, opcode, squeue, types};
+use slopio::buf_ring_memory::RingBuffer;
 
 const IORING_REGISTER_PBUF_RING: libc::c_uint = 22;
 const IORING_REGISTER_PBUF_STATUS: libc::c_uint = 26;
@@ -172,6 +173,7 @@ fn head(ring: &IoUring) -> u16 {
 
 #[derive(Debug, Clone, Copy)]
 struct Cqe {
+    user_data: u64,
     result: i32,
     flags: u32,
 }
@@ -198,6 +200,7 @@ fn wait(ring: &mut IoUring, n: usize) -> Vec<Cqe> {
             Err(e) => panic!("io_uring_enter: {e}"),
         }
         out.extend(ring.completion().map(|c| Cqe {
+            user_data: c.user_data(),
             result: c.result(),
             flags: c.flags(),
         }));
@@ -430,4 +433,144 @@ fn incremental_buffer_retires_below_min_left() {
     assert_eq!((next.result, next.bid()), (100, Some(1)), "{next:?}");
     assert!(next.buf_more(), "{next:?}");
     assert_eq!(raw.bytes(1, 0, 100), &[4; 100]);
+}
+
+/// With the CQ full, the kernel parks completions on its overflow list, and
+/// every later one goes there too, so they still reach userspace in the order
+/// the buffers were committed: the order an incremental ring rebuilds its
+/// offsets from. Checked with the runtime's own accounting, against a CQ of
+/// two entries and six connections writing into one buffer.
+#[test]
+fn overflowed_completions_keep_the_commit_order() {
+    const SOCKETS: usize = 6;
+    // Declared first, dropped last: the kernel may still write into it until
+    // the ring is gone.
+    let rb;
+    let mut ring = IoUring::builder()
+        .setup_coop_taskrun()
+        .setup_single_issuer()
+        .setup_defer_taskrun()
+        .setup_cqsize(2)
+        .build(2)
+        .expect("io_uring setup");
+    rb = match RingBuffer::<BUFFER_SIZE, ENTRIES, { ENTRIES as u32 }, 1>::new(&ring, 0, BGID) {
+        Ok(rb) => rb,
+        Err(e) => {
+            eprintln!("skipped: {e}");
+            return;
+        }
+    };
+
+    let mut pairs: Vec<(TcpStream, TcpStream)> = (0..SOCKETS).map(|_| tcp_pair()).collect();
+    for (i, (_, server)) in pairs.iter().enumerate() {
+        arm_recv_multi(&mut ring, server.as_raw_fd(), i as u64);
+    }
+
+    // Rounds of every client writing, each run through the kernel with
+    // nothing reaped: past two, every completion overflows.
+    for _ in 0..4 {
+        for (i, (client, _)) in pairs.iter_mut().enumerate() {
+            client.write_all(&[b'a' + i as u8; 100]).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        let ts = types::Timespec::new().nsec(20_000_000);
+        let _ = ring
+            .submitter()
+            .submit_with_args(1, &types::SubmitArgs::new().timespec(&ts));
+    }
+
+    // Reap everything, flushing the overflow list as the CQ empties.
+    let mut cqes = Vec::new();
+    loop {
+        let before = cqes.len();
+        cqes.extend(ring.completion().map(|c| Cqe {
+            user_data: c.user_data(),
+            result: c.result(),
+            flags: c.flags(),
+        }));
+        if cqes.len() == before {
+            let ts = types::Timespec::new().nsec(50_000_000);
+            match ring
+                .submitter()
+                .submit_with_args(1, &types::SubmitArgs::new().timespec(&ts))
+            {
+                Err(e) if e.raw_os_error() == Some(libc::ETIME) => break,
+                _ => {}
+            }
+        }
+    }
+    eprintln!("{} completions through a CQ of 2", cqes.len());
+    assert!(cqes.len() > 2, "nothing overflowed: {cqes:?}");
+
+    // Each completion's bytes are where the accounting puts them, and are the
+    // ones its connection sent.
+    let mut delivered = 0;
+    for c in &cqes {
+        let Some(bid) = c.bid() else { continue };
+        let offset = rb.consumed(bid, c.result, c.flags);
+        if c.result <= 0 {
+            continue;
+        }
+        let base = rb.ptr_for_bid(bid).unwrap();
+        let data = unsafe {
+            std::slice::from_raw_parts(base.as_ptr().add(offset as usize), c.result as usize)
+        };
+        let expected = b'a' + c.user_data as u8;
+        assert!(
+            data.iter().all(|&b| b == expected),
+            "completion {c:?} placed at {offset} of buffer {bid} holds another \
+             connection's bytes: the completions arrived out of commit order",
+        );
+        delivered += c.result as usize;
+    }
+    assert!(delivered > 0);
+}
+
+/// A recv the kernel hands to an io-wq worker — `IOSQE_ASYNC` here, a failed
+/// poll arm under memory pressure in the runtime — commits its buffer when it
+/// picks it, taking all the room left, before it knows how much it will read.
+/// The buffer leaves the ring with most of it unwritten, and the completion
+/// still carries only what was read.
+#[test]
+fn an_io_wq_recv_takes_the_rest_of_an_incremental_buffer() {
+    let mut ring = new_ring();
+    let raw = match RawRing::register(&ring, IOU_PBUF_RING_INC, 0) {
+        Ok(raw) => raw,
+        Err(e) => {
+            eprintln!("skipped: no IOU_PBUF_RING_INC ({e})");
+            return;
+        }
+    };
+    if kernel_head(&ring).is_none() {
+        eprintln!("skipped: no IORING_REGISTER_PBUF_STATUS (kernel < 6.8)");
+        return;
+    }
+
+    let (mut client, server) = tcp_pair();
+    client.write_all(b"hello").unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    let sqe = opcode::Recv::new(types::Fd(server.as_raw_fd()), std::ptr::null_mut(), 0)
+        .buf_group(BGID)
+        .build()
+        .flags(squeue::Flags::BUFFER_SELECT | squeue::Flags::ASYNC)
+        .user_data(1);
+    unsafe { ring.submission().push(&sqe).expect("SQ full") };
+    ring.submit().expect("submit");
+
+    let c = wait(&mut ring, 1)[0];
+    eprintln!(
+        "io-wq recv: result {} bid {:?} buf_more {}, head after: {}",
+        c.result,
+        c.bid(),
+        c.buf_more(),
+        head(&ring)
+    );
+    assert_eq!((c.result, c.bid()), (5, Some(0)), "{c:?}");
+    assert_eq!(raw.bytes(0, 0, 5), b"hello");
+    assert_eq!(
+        head(&ring),
+        1,
+        "the io-wq recv left its buffer at the head: it committed only what it read"
+    );
+    assert!(!c.buf_more(), "the buffer left the ring: {c:?}");
 }
