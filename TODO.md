@@ -96,19 +96,19 @@ Line numbers are as of commit 2fbf8fa. Each was reproduced on a real ring
   `multishot_rearm.rs` (simulated, TCP only: the simulated ring writes no
   `recvmsg` header), `multi_recv_test.rs` and `udp_test.rs` (real ring); not
   run under Miri here.
-- [ ] **The shutdown flag wakes nobody.** The eventfd completion only sets
-  `shutting_down` (`io_driver/mod.rs:546`). A `MultiAccept` in the root future
+- [ ] **The shutdown flag wakes nobody.** A `SIGTERM` with no `Signals`
+  stream only sets `shutting_down` (`IODriver::deliver_os_signal`). A `MultiAccept` in the root future
   sees it because the root is polled on every turn (exit 0.4 ms after
   `SIGTERM`); the same accept loop in a spawned task that the root awaits is
   never polled again, `SIGTERM` does nothing, and the watchdog ends the
   process with code 1 thirty seconds later. Wake what waits on the flag: the
   parked multishot accepts at least, their wakers are in the slab. Goes with
   "Graceful shutdown" in `docs/future-work.md`.
-- [ ] **The signal watchdog kills a process that shut down cleanly.**
-  `setup_sig_handling` (`lib.rs:152`) sleeps 30 s after the signal and calls
-  `process::exit(1)` whatever happened since. Repro: the workers return 0.5 s
-  after `SIGTERM`, `main` goes on with its own work, and the process exits
-  with code 1 at 30.5 s. Disarm it when `Topology::run` returns.
+  Reproduced deterministically by `an_accept_loop_in_a_spawned_task_misses_sigterm`
+  (`tests/dst_signals.rs`), which asserts the bug; flip it with the fix.
+- [x] **The signal watchdog kills a process that shut down cleanly.** The
+  stop deadline (`topology/signals.rs`) now checks a flag `Topology::run`
+  raises once every worker has returned. Not covered by a test: it takes 30 s.
 - [ ] **`BufRingSpec::make_buffer` and `recycle_bid` are public and safe.**
   (`io_driver/buf_ring.rs:105`, `:109`.) `make_buffer` does not check `len`:
   `Ring::make_buffer(0, 1 << 20).as_ref()` on 64-byte buffers is a megabyte
@@ -134,8 +134,8 @@ Smaller:
   `timeout(d, recv)` in a loop loses stream data whenever the two race. Read
   from the code, not reproduced. Inherent to cancelling by drop; the doc
   should say so and point at `select(&mut recv, ..)`.
-- [ ] **`Topology::run` blocks `SIGTERM` / `SIGINT` on the calling thread
-  only** (`topology/mod.rs:187`). A thread started before it takes the signal
+- [ ] **`Topology::run` blocks its signal set on the calling thread
+  only** (`topology/signals.rs`, `block`). A thread started before it takes the signal
   with the default action and the process dies without a shutdown (exit 143
   in the first repro). Document that `run` comes before any other thread, or
   install a handler instead of relying on the mask.

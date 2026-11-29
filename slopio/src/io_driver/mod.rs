@@ -13,6 +13,7 @@ use crate::deterministic_testing::FakeRing;
 #[cfg(feature = "simulation")]
 use crate::deterministic_testing::FakeRingHandle;
 use crate::runtime::peers::PeerTable;
+use crate::runtime::signals::Signal;
 
 use crate::{
     io_driver::{
@@ -39,8 +40,8 @@ pub(crate) mod sys;
 mod user_data;
 
 pub(crate) use user_data::{
-    IO_MULTI, IO_REPLY_SIGNAL, MsgPtrUserData, PeerUserData, TAG_IGNORED, TAG_IO, TAG_MESSAGE,
-    TAG_MSG_PTR, UserData,
+    IO_MULTI, IO_OS_SIGNAL, IO_REPLY_SIGNAL, MsgPtrUserData, PeerUserData, TAG_IGNORED, TAG_IO,
+    TAG_MESSAGE, TAG_MSG_PTR, UserData,
 };
 
 pub use message::{Endpoint, ErasedMessage, Header, Message};
@@ -84,6 +85,9 @@ pub struct IODriver {
     /// Heap-allocated, type-erased messages delivered by peers via MSG_RING,
     /// drained by `recv_msg_from_peer`.
     msg_inbox: UnsafeCell<MsgInbox>,
+    /// OS signals posted to this worker over MSG_RING, drained by the
+    /// worker's [`Signals`](crate::runtime::signals::Signals) stream.
+    signal_inbox: UnsafeCell<SignalInbox>,
     /// Slots this worker reserved for replies to requests it sent. A peer's
     /// reply names its slot in `receiver.slab`; delivery routes it here and
     /// wakes the awaiting future instead of the generic `msg_inbox`.
@@ -141,6 +145,21 @@ struct PeerInbox {
     queue: VecDeque<PeerMessage>,
     waker: Option<Waker>,
     /// A receive future is parked here; the inbox has a single consumer.
+    parked: bool,
+}
+
+/// Signals for this worker's [`Signals`](crate::runtime::signals::Signals)
+/// stream. Only queued while one exists: with none, a signal gets the
+/// runtime's default (see [`IODriver::deliver_os_signal`]).
+#[derive(Default)]
+struct SignalInbox {
+    /// Each signal at most once, like the kernel's own pending set: a burst of
+    /// `SIGHUP`s the handler has not caught up with is one `SIGHUP`.
+    queue: VecDeque<Signal>,
+    waker: Option<Waker>,
+    /// A `Signals` stream exists on this worker.
+    subscribed: bool,
+    /// It is parked here; the inbox has a single consumer.
     parked: bool,
 }
 
@@ -453,6 +472,7 @@ impl IODriver {
             buf_rings: UnsafeCell::new([None; UserData::MAX_RINGS as usize]),
             peers: Default::default(),
             peer_inbox: Default::default(),
+            signal_inbox: Default::default(),
             msg_inbox: Default::default(),
             reply_slab: Default::default(),
             pending_closes: Default::default(),
@@ -554,9 +574,6 @@ impl IODriver {
                     SingleProcessResult::LinkCompleted => {
                         slab.remove_raw(index);
                     }
-                    SingleProcessResult::Shutdown => {
-                        self.shutting_down.replace(true);
-                    }
                     // Single-shot ops submit at first poll, so a CQE never finds Init.
                     SingleProcessResult::InvalidState(msg) => {
                         panic!("single-shot slot {index}: {msg}")
@@ -578,6 +595,10 @@ impl IODriver {
             Event::ReplySignal { status } => {
                 // `index` is the reply slot the peer named; nothing is owned.
                 self.route_signal(index as u32, status);
+            }
+            Event::OsSignal { signo } => {
+                // No slab entry — the signal number is the whole message.
+                self.deliver_os_signal(signo);
             }
         }
     }
@@ -809,6 +830,81 @@ impl IODriver {
             .build()
             .user_data(UserData::ignored_only().into_bits());
         self.push_anon_op(entry);
+    }
+
+    /// Ask every loop on this worker that watches the shutdown flag to stop.
+    pub(crate) fn request_shutdown(&self) {
+        self.shutting_down.replace(true);
+    }
+
+    /// Hand an OS signal to this worker's `Signals` stream, or apply the
+    /// default when it has none: `SIGTERM` and `SIGINT` raise the shutdown
+    /// flag, anything else is dropped. A worker that subscribes decides for
+    /// itself, so the runtime does nothing behind its back.
+    fn deliver_os_signal(&self, signo: i32) {
+        let Some(signal) = Signal::from_number(signo) else {
+            // The signal thread only forwards signals of the declared set.
+            debug_assert!(false, "signal {signo} is not one slopio handles");
+            return;
+        };
+        let inbox = unsafe { &mut *self.signal_inbox.get() };
+        if inbox.subscribed {
+            if !inbox.queue.contains(&signal) {
+                inbox.queue.push_back(signal);
+            }
+            if let Some(waker) = inbox.waker.take() {
+                waker.wake();
+            }
+        } else if signal.is_shutdown() {
+            self.request_shutdown();
+        }
+    }
+
+    /// A `Signals` stream was created on this worker.
+    ///
+    /// Panics if one already exists: each signal goes to one consumer, and two
+    /// handlers each seeing half of them would be a silent bug.
+    pub(crate) fn subscribe_signals(&self) {
+        let inbox = unsafe { &mut *self.signal_inbox.get() };
+        assert!(
+            !inbox.subscribed,
+            "a Signals stream already exists on this worker; it has a single consumer"
+        );
+        inbox.subscribed = true;
+    }
+
+    /// The `Signals` stream is gone. Signals it had not taken yet are
+    /// dropped, and later ones get the runtime's default again.
+    pub(crate) fn unsubscribe_signals(&self, parked: &mut bool) {
+        let inbox = unsafe { &mut *self.signal_inbox.get() };
+        unpark(&mut inbox.parked, &mut inbox.waker, parked);
+        inbox.subscribed = false;
+        inbox.queue.clear();
+    }
+
+    /// Poll for the next signal of this worker's `Signals` stream.
+    pub(crate) fn poll_signal_inbox(
+        &self,
+        waker: &Waker,
+        parked: &mut bool,
+    ) -> std::task::Poll<Signal> {
+        let inbox = unsafe { &mut *self.signal_inbox.get() };
+        match inbox.queue.pop_front() {
+            Some(signal) => {
+                unpark(&mut inbox.parked, &mut inbox.waker, parked);
+                std::task::Poll::Ready(signal)
+            }
+            None => {
+                park(
+                    &mut inbox.parked,
+                    &mut inbox.waker,
+                    parked,
+                    waker,
+                    "signal inbox",
+                );
+                std::task::Poll::Pending
+            }
+        }
     }
 
     /// Push an inbound peer message and wake any pending `recv_from_peer`.
@@ -1150,18 +1246,6 @@ impl IODriver {
         #[cfg(feature = "simulation")]
         ring_inner.note_wakeup_timeout(duration);
         ring_inner.add(&entry);
-    }
-
-    pub(crate) fn push_signal_op(&self, fd: RawFd) -> OneshotToken {
-        let slab = unsafe { &mut *self.slab.get() };
-        let ring_inner = unsafe { &mut *self.ring.get() };
-        let mut sig_data = Box::new([0u8; 8]);
-        let ptr = sig_data.as_mut_ptr();
-        let token = slab.insert(SingleOpState::Signal(sig_data), 0);
-        let mut entry = opcode::Read::new(Fd(fd), ptr, 8).build();
-        entry.set_user_data(UserData::single(token.raw()).into_bits());
-        ring_inner.add(&entry);
-        token
     }
 
     fn poll_op_multishot(
@@ -1736,7 +1820,6 @@ enum SingleOpState {
         waker: Waker,
     },
     Ended(OpMetadata),
-    Signal(Box<[u8; 8]>),
     /// Slot for a non-terminal op in a link chain. The `u64` is the slab
     /// id of the next link, so a cancel walker can traverse the chain and
     /// reap slab entries. No waker — the result is dropped on completion.

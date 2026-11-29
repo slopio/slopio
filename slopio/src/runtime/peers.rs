@@ -5,17 +5,14 @@ use std::sync::atomic::{AtomicI32, Ordering};
 /// Per-thread slot in the shared [`PeerTable`]. A single writer (the owning
 /// worker) publishes `ring_fd` once, at startup; everyone else only reads.
 pub struct PeerSlot {
-    /// Wakeup doorbell, created by the parent before any worker starts.
-    pub eventfd: RawFd,
     /// The worker's io_uring fd — MSG_RING target. `-1` until the owning
     /// worker has created its ring and called [`PeerTable::publish`].
     ring_fd: AtomicI32,
 }
 
 impl PeerSlot {
-    fn new(eventfd: RawFd) -> Self {
+    fn new() -> Self {
         Self {
-            eventfd,
             ring_fd: AtomicI32::new(-1),
         }
     }
@@ -39,17 +36,18 @@ impl PeerSlot {
 /// plain shared `Arc` rather than a scoped-thread-local.
 pub struct PeerTable {
     slots: Box<[PeerSlot]>,
+    /// Every worker, plus the thread that forwards signals to them.
     ready: Barrier,
 }
 
 impl PeerTable {
-    /// Build the table from the parent-created eventfds (one per worker).
-    /// Ring fds start unset and are filled in by each worker via
-    /// [`publish`](Self::publish).
-    pub fn new(eventfds: &[RawFd]) -> Self {
+    /// A table for `threads` workers. Ring fds start unset and are filled in
+    /// by each worker via [`publish`](Self::publish); the signal thread
+    /// waits for all of them with `wait_ready`.
+    pub fn new(threads: usize) -> Self {
         Self {
-            slots: eventfds.iter().map(|&fd| PeerSlot::new(fd)).collect(),
-            ready: Barrier::new(eventfds.len()),
+            slots: (0..threads).map(|_| PeerSlot::new()).collect(),
+            ready: Barrier::new(threads + 1),
         }
     }
 
@@ -72,6 +70,12 @@ impl PeerTable {
         self.slots[thread_id]
             .ring_fd
             .store(ring_fd, Ordering::Release);
+        self.ready.wait();
+    }
+
+    /// Called once by the signal thread: wait until every worker has
+    /// published its ring fd.
+    pub(crate) fn wait_ready(&self) {
         self.ready.wait();
     }
 }

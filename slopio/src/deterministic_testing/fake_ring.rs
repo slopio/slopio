@@ -13,7 +13,7 @@ use std::time::SystemTime;
 
 use io_uring::{opcode, squeue};
 
-use crate::io_driver::BufRingProvider;
+use crate::io_driver::{BufRingProvider, UserData};
 
 use super::actor::{Actor, ActorCx, Effect, ReadReply, WriteReply};
 use super::clock::{self, Nanos};
@@ -27,6 +27,7 @@ use super::sqe::{
 };
 use super::timeline::{Item, Outcome, Pending, Source, Timeline};
 use super::virtual_clock::VirtualClock;
+use crate::runtime::signals::Signal;
 
 /// Where the simulated ring gets time, and what it does to wait.
 ///
@@ -1145,6 +1146,8 @@ struct FakeRingState {
     /// arms these and one consumer reads them, and the address was only ever
     /// standing in for a boundary that is not there.
     wakeup_nanos: Nanos,
+    /// Signals the simulated topology takes: only these can be posted.
+    signals: Vec<Signal>,
 }
 
 /// A test's handle on a [`FakeRing`]: what the runtime submitted, and what
@@ -1391,7 +1394,58 @@ impl FakeRingHandle {
             .chain(state.waiting.iter())
             .map(|p| owed(&p.source))
             .sum();
-        state.scenario.remaining() + undelivered
+        state.scenario.remaining() + undelivered + state.timeline.signals()
+    }
+
+    /// Post `signal` to the ring as soon as it is next waited on, as the
+    /// signal thread does when the process receives it: a MSG_RING completion
+    /// no op asked for, read by the runtime's real signal path.
+    ///
+    /// Only for a signal the topology would take: `SIGTERM`, `SIGINT`, and
+    /// what [`FakeRingBuilder::signals`] declares. Any other gets the kernel's
+    /// default action, which ends the process, so asking for it panics.
+    ///
+    /// Counted by [`scenario_remaining`](Self::scenario_remaining) until it is
+    /// posted, so a run that ended before its signal fails the usual check.
+    pub fn signal(&self, signal: Signal) {
+        self.signal_at(signal, None);
+    }
+
+    /// Post `signal` after `delay`, counted from now: before the run starts,
+    /// from when the ring was built.
+    pub fn signal_after(&self, signal: Signal, delay: std::time::Duration) {
+        self.signal_at(signal, Some(Delay::Exact(delay)));
+    }
+
+    /// Post `signal` after a delay drawn from `min..=max`, settled by the seed
+    /// and the order signals and other draws are declared in.
+    pub fn signal_between(
+        &self,
+        signal: Signal,
+        min: std::time::Duration,
+        max: std::time::Duration,
+    ) {
+        assert!(
+            min <= max,
+            "signal_between({min:?}, {max:?}) is an empty range"
+        );
+        self.signal_at(signal, Some(Delay::Between(min, max)));
+    }
+
+    fn signal_at(&self, signal: Signal, delay: Option<Delay>) {
+        let mut state = self.0.borrow_mut();
+        assert!(
+            state.signals.contains(&signal),
+            "{signal:?} is not taken: declare it with FakeRingBuilder::signals, as \
+             Topology::signals would; otherwise the kernel ends the process"
+        );
+        let after = state.scenario.resolve_delay(delay).map_or(0, nanos);
+        let due = state.pace.now().saturating_add(after);
+        let seq = state.next_seq;
+        state.next_seq += 1;
+        state
+            .timeline
+            .schedule_at(Item::Signal { signal }, due, seq);
     }
 
     /// Install a provided-buffer ring under `bgid`.
@@ -1484,6 +1538,8 @@ pub struct FakeRingBuilder {
     seed: u64,
     kernel_faults: KernelFaults,
     journal: bool,
+    /// Signals declared besides `SIGTERM` and `SIGINT`.
+    signals: Vec<Signal>,
 }
 
 impl FakeRingBuilder {
@@ -1501,6 +1557,14 @@ impl FakeRingBuilder {
     /// with it on is the same run, now visible.
     pub fn journal(mut self) -> Self {
         self.journal = true;
+        self
+    }
+
+    /// Take `signals` too, besides `SIGTERM` and `SIGINT`, as
+    /// [`Topology::signals`](crate::topology::Topology::signals) does: only a
+    /// signal taken can be posted with [`FakeRingHandle::signal`].
+    pub fn signals(mut self, signals: &[Signal]) -> Self {
+        self.signals.extend_from_slice(signals);
         self
     }
 
@@ -1563,6 +1627,10 @@ impl FakeRingBuilder {
             stalled_at: 0,
             stalled_waits: 0,
             wakeup_nanos: 0,
+            signals: [Signal::Term, Signal::Int]
+                .into_iter()
+                .chain(self.signals)
+                .collect(),
         })));
         (FakeRing(handle.clone()), handle)
     }
@@ -1772,6 +1840,15 @@ impl FakeRing {
                         }
                         Item::Wake { fd } => {
                             repull(&mut state, fd, fired_at);
+                            continue;
+                        }
+                        Item::Signal { signal } => {
+                            log(&mut state, fired_at, || Event::Signal { signal });
+                            state.cq.push_back(Completion {
+                                user_data: UserData::os_signal().into_bits(),
+                                result: signal.number(),
+                                flags: 0,
+                            });
                             continue;
                         }
                     };

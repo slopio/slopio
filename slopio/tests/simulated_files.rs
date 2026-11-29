@@ -33,7 +33,7 @@ fn simulated() -> (FakeRing, FakeRingHandle) {
 }
 
 fn run<F: Future>(fake: FakeRing, future: F) -> F::Output {
-    RuntimeInner::simulated(fake).block_on::<(), _>(future, None, |run| run())
+    RuntimeInner::simulated(fake).block_on::<(), _>(future, |run| run())
 }
 
 /// Enough passes of the event loop to submit a cancel or a close and reap what

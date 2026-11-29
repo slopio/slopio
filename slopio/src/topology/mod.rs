@@ -20,16 +20,18 @@
 mod cpus;
 mod nic;
 mod plan;
+mod signals;
 mod thread;
 
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
 use crate::io_driver::BufRingSet;
 use crate::runtime::RuntimeOptions;
-use crate::runtime::eventfd;
 use crate::runtime::peers::PeerTable;
+use crate::runtime::signals::Signal;
 
 pub use crate::machine::{Machine, Nic, PacketCpusError, RxQueue};
 use crate::telemetry::{DEFAULT_TELEMETRY, DefaultTelemetry, Telemetry};
@@ -76,6 +78,8 @@ pub struct Topology<T> {
     telemetry: T,
     groups: Vec<Group<T>>,
     per_core: Option<PerCore<T>>,
+    /// Signals taken from the kernel and posted to every worker.
+    signals: Vec<Signal>,
 }
 
 impl Topology<DefaultTelemetry> {
@@ -130,7 +134,25 @@ impl<T: Telemetry + Send + Sync + 'static> Topology<T> {
             telemetry,
             groups: Vec::new(),
             per_core: None,
+            signals: vec![Signal::Term, Signal::Int],
         }
+    }
+
+    /// Takes `signals` from the kernel too, besides `SIGTERM` and `SIGINT`:
+    /// every worker gets each one on its
+    /// [`signals()`](crate::runtime::signals::signals) stream instead of the
+    /// kernel ending the process.
+    ///
+    /// Declared here because the set must be blocked before any thread
+    /// starts: a thread that does not block a signal can be picked to receive
+    /// it, and then it gets the kernel's default action.
+    pub fn signals(&mut self, signals: &[Signal]) -> &mut Self {
+        for &signal in signals {
+            if !self.signals.contains(&signal) {
+                self.signals.push(signal);
+            }
+        }
+        self
     }
 
     /// Adds a group of `threads` running the future `f` builds, with the
@@ -184,7 +206,7 @@ impl<T: Telemetry + Send + Sync + 'static> Topology<T> {
     /// Starts every thread and blocks until all of them return.
     pub fn run(self) {
         crate::ignore_sigpipe();
-        crate::block_signals_for_thread();
+        signals::block(&self.signals);
 
         let mut requests = Vec::new();
         for group in &self.groups {
@@ -263,13 +285,10 @@ impl<T: Telemetry + Send + Sync + 'static> Topology<T> {
 
         let num_threads = plan.groups.iter().map(|g| g.ids.len()).sum();
         let workers = first_worker..num_threads;
-        let fds = (0..num_threads)
-            .map(|_| eventfd::create_eventfd())
-            .collect::<Vec<_>>();
-        crate::setup_sig_handling(fds.clone());
-
         // Ring fds are published by each thread once it has created its ring.
-        let peers = Arc::new(PeerTable::new(&fds));
+        let peers = Arc::new(PeerTable::new(num_threads));
+        let stopped = Arc::new(AtomicBool::new(false));
+        signals::start(self.signals.clone(), peers.clone(), stopped.clone());
         let telemetry = Arc::new(self.telemetry);
         let mut handles = Vec::with_capacity(num_threads);
         for (group, launch) in plan.groups.iter().zip(launches) {
@@ -286,7 +305,6 @@ impl<T: Telemetry + Send + Sync + 'static> Topology<T> {
                     options: group.options,
                     sq_cpu: group.sq_cpus.get(i).copied(),
                     telemetry: telemetry.clone(),
-                    event_fd: fds[thread_id],
                     peers: peers.clone(),
                 }));
             }
@@ -295,5 +313,6 @@ impl<T: Telemetry + Send + Sync + 'static> Topology<T> {
         for handle in handles {
             handle.join().unwrap();
         }
+        stopped.store(true, Ordering::Release);
     }
 }

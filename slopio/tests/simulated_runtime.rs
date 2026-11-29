@@ -41,11 +41,10 @@ fn a_send_completes_through_the_whole_driver() {
     let (fake, _handle) = simulated();
     let socket = simulated_socket();
 
-    let (result, _buf) = RuntimeInner::simulated(fake).block_on::<(), _>(
-        async move { socket_send(&socket, b"hello").await },
-        None,
-        |run| run(),
-    );
+    let (result, _buf) = RuntimeInner::simulated(fake)
+        .block_on::<(), _>(async move { socket_send(&socket, b"hello").await }, |run| {
+            run()
+        });
 
     // Nothing here was scripted: a send completes on its own, and getting the
     // byte count back means the token round-tripped through the slab and the
@@ -82,7 +81,6 @@ fn a_dropped_socket_closes_through_the_ring_after_its_cancelled_read() {
                 "the cancel's CQE should have released the last ref"
             );
         },
-        None,
         |run| run(),
     );
 }
@@ -102,7 +100,6 @@ fn a_scripted_write_reports_and_records_what_it_accepted() {
             let (broken, _) = socket_send(&socket, b"world").await;
             (short, broken)
         },
-        None,
         |run| run(),
     );
 
@@ -127,7 +124,6 @@ fn a_vectored_send_is_recorded_as_one_write() {
 
     let (result, bufs) = RuntimeInner::simulated(fake).block_on::<(), _>(
         async move { socket_send_vectored(&socket, vec![head, body]).await },
-        None,
         |run| run(),
     );
 
@@ -149,7 +145,6 @@ fn a_zero_copy_vectored_send_is_recorded_as_one_write() {
 
     let (result, bufs) = RuntimeInner::simulated(fake).block_on::<(), _>(
         async move { socket_send_vectored_zc(&socket, vec![head, body]).await },
-        None,
         |run| run(),
     );
 
@@ -168,7 +163,6 @@ fn a_scripted_read_reaches_the_awaiting_task() {
 
     let (result, buf) = RuntimeInner::simulated(fake).block_on::<(), _>(
         async move { socket_recv(&socket, vec![0u8; 32]).await },
-        None,
         |run| run(),
     );
 
@@ -214,7 +208,6 @@ fn a_peek_leaves_the_scripted_read_for_the_next_recv() {
             let (eof, _) = socket_recv(&socket, vec![0u8; 32]).await;
             (first, second, consumed, peeked_eof.unwrap(), eof.unwrap())
         },
-        None,
         |run| run(),
     );
 
@@ -248,7 +241,6 @@ fn concurrent_sends_all_complete() {
             }
             total
         },
-        None,
         |run| run(),
     );
 
@@ -266,7 +258,6 @@ fn a_timer_fires_without_any_time_actually_passing() {
     let started = Instant::now();
     RuntimeInner::simulated(fake).block_on::<(), _>(
         async move { Sleep::during(Duration::from_secs(5)).await },
-        None,
         |run| run(),
     );
     let wall = started.elapsed();
@@ -308,7 +299,6 @@ fn select_resolves_on_whichever_sleep_is_shorter() {
                     select(Sleep::during(short), never_reached(long)).await;
                 }
             },
-            None,
             |run| run(),
         );
 
@@ -337,7 +327,6 @@ fn work_continues_normally_after_a_select() {
             // loop — and must not queue behind the arm that lost.
             Sleep::during(Duration::from_millis(50)).await;
         },
-        None,
         |run| run(),
     );
 }
@@ -354,7 +343,6 @@ fn a_managed_recv_hands_a_borrowed_buffer_to_the_task() {
             let buffer = recv.next().await.expect("a chunk").expect("no error");
             buffer.as_ref().to_vec()
         },
-        None,
         |run| run(),
     );
 
@@ -385,7 +373,6 @@ fn a_ring_of_two_serves_more_reads_than_it_has_buffers() {
             }
             got
         },
-        None,
         |run| run(),
     );
 
@@ -436,7 +423,6 @@ fn holding_every_buffer_drains_the_ring() {
             }
             (held.len(), failure)
         },
-        None,
         |run| run(),
     );
 
@@ -459,7 +445,6 @@ fn read_hello_through_the_ring() -> Vec<u8> {
             let buffer = recv.next().await.expect("a chunk").expect("no error");
             buffer.as_ref().to_vec()
         },
-        None,
         |run| run(),
     )
 }
@@ -492,7 +477,6 @@ fn a_buffer_kept_past_the_run_is_refused() {
             let mut recv = MultiRecv::<ManagedRing>::new(socket);
             recv.next().await.expect("a chunk").expect("no error")
         },
-        None,
         |run| run(),
     );
 }
@@ -527,7 +511,6 @@ fn a_timed_out_read_leaves_its_data_for_the_next_one() {
             let n = result.expect("the second read succeeded");
             buf[..n].to_vec()
         },
-        None,
         |run| run(),
     );
 
@@ -564,7 +547,6 @@ fn second_completion_was_already_there(batched: bool) -> bool {
                 SelectResult::Second(_),
             )
         },
-        None,
         |run| run(),
     )
 }
@@ -622,7 +604,6 @@ fn a_whole_batch_is_drained_in_one_pass() {
                 SelectResult::Second(taken) => taken,
             }
         },
-        None,
         |run| run(),
     );
 
@@ -647,7 +628,6 @@ fn a_ring_buffer_is_sent_back_as_is() {
             let (result, _buffer) = socket_send(recv.socket(), buffer).await;
             result.expect("the send succeeded")
         },
-        None,
         |run| run(),
     );
 
@@ -681,7 +661,6 @@ fn a_sent_ring_buffer_returns_to_the_ring_once_the_send_completes() {
             }
             echoed
         },
-        None,
         |run| run(),
     );
 
@@ -704,7 +683,6 @@ fn a_sleep_fires_on_virtual_time_whatever_real_time_setup_took() {
     let start = clock.now();
     RuntimeInner::simulated(fake).block_on::<(), _>(
         async { Sleep::during(Duration::from_millis(100)).await },
-        None,
         |run| run(),
     );
     let slept = clock.now() - start;
@@ -735,7 +713,6 @@ fn virtual_wall_time_starts_at_the_same_date_on_every_run() {
                 VirtualClock::wall_start() + clock.elapsed(),
             );
         },
-        None,
         |run| run(),
     );
 }
@@ -754,7 +731,6 @@ fn now_is_the_wall_time_across_re_anchors() {
                 assert_eq!(slopio::runtime::now(), clock.now_wall(), "after {ms}ms");
             }
         },
-        None,
         |run| run(),
     );
 }
@@ -789,7 +765,6 @@ fn read_flow(seed: u64, payload: &[u8]) -> (Vec<u8>, Vec<usize>, bool) {
             }
             (got, lens, dry)
         },
-        None,
         |run| run(),
     );
     assert_eq!(handle.scenario_remaining(), 0, "seed {seed}");
@@ -864,7 +839,6 @@ fn a_dry_ring_keeps_the_rest_of_a_flow_for_the_re_armed_recv() {
                 }
                 (got, dry)
             },
-            None,
             |run| run(),
         );
 
@@ -911,7 +885,6 @@ fn a_spaced_flow_waits_a_drawn_gap_between_drains() {
                 }
                 (got, times)
             },
-            None,
             |run| run(),
         );
 
@@ -959,7 +932,6 @@ fn read_cut_flow(seed: u64, payload: &[u8], cut: Cut) -> (Vec<u8>, CompletionErr
             );
             (got, end)
         },
-        None,
         |run| run(),
     );
 
@@ -1025,7 +997,6 @@ fn a_flow_reaches_the_task_whole_through_hiccups() {
                 }
                 got
             },
-            None,
             |run| run(),
         );
 
@@ -1043,7 +1014,6 @@ fn a_flow_on_a_single_shot_read_is_refused() {
 
     RuntimeInner::simulated(fake).block_on::<(), _>(
         async move { socket_recv(&socket, vec![0u8; 8]).await },
-        None,
         |run| run(),
     );
 }

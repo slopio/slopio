@@ -405,7 +405,7 @@ fn a_ping_pong_client_actor_is_answered_by_an_echo_server() {
         let report = Rc::new(RefCell::new(PingPongReport::default()));
         handle.attach(fd, PingPong::new(messages(), report.clone()));
 
-        RuntimeInner::simulated(fake).block_on::<PeerRing, _>(echo(socket), None, |run| run());
+        RuntimeInner::simulated(fake).block_on::<PeerRing, _>(echo(socket), |run| run());
 
         let report = report.borrow();
         assert_eq!(report.wrong, None, "seed {seed}");
@@ -437,7 +437,6 @@ fn a_server_that_holds_its_answer_blocks_a_ping_pong_client() {
             let (sent, _) = send_all(recv.socket(), held).await;
             sent.expect("the actor takes every write");
         },
-        None,
         |run| run(),
     );
 }
@@ -500,7 +499,6 @@ fn bytes_no_buffer_could_take_wait_in_the_socket() {
             }
             got
         },
-        None,
         |run| run(),
     );
 
@@ -545,7 +543,6 @@ fn an_actor_opens_when_the_accept_hands_its_descriptor_out() {
             drop(listener);
             echo(conn).await;
         },
-        None,
         |run| run(),
     );
 
@@ -591,7 +588,6 @@ fn a_write_wakes_a_read_already_waiting_on_the_actor() {
             sent.expect("the actor takes the write");
             chunk.expect("a chunk").expect("no error").as_ref().to_vec()
         },
-        None,
         |run| run(),
     );
 
@@ -627,7 +623,7 @@ fn a_dialogue_plays_out_against_an_echo_server() {
             .build();
         handle.attach(socket.fd(), peer);
 
-        RuntimeInner::simulated(fake).block_on::<PeerRing, _>(echo(socket), None, |run| run());
+        RuntimeInner::simulated(fake).block_on::<PeerRing, _>(echo(socket), |run| run());
 
         report.borrow().assert_finished();
     }
@@ -679,8 +675,7 @@ fn a_closure_checks_a_framed_reply_however_it_splits() {
             .build();
         handle.attach(socket.fd(), peer);
 
-        RuntimeInner::simulated(fake)
-            .block_on::<PeerRing, _>(framed_echo(socket), None, |run| run());
+        RuntimeInner::simulated(fake).block_on::<PeerRing, _>(framed_echo(socket), |run| run());
 
         report.borrow().assert_finished();
     }
@@ -707,7 +702,6 @@ fn a_wrong_reply_resets_the_connection_and_is_reported() {
                 None => "eof".into(),
             }
         },
-        None,
         |run| run(),
     );
 
@@ -746,7 +740,6 @@ fn a_program_that_stops_early_leaves_the_dialogue_unfinished() {
             let (sent, _) = send_all(recv.socket(), got).await;
             sent.expect("the actor takes every write");
         },
-        None,
         |run| run(),
     );
 
@@ -840,7 +833,7 @@ fn an_echo_server_finishes_a_dialogue_whose_sends_drain_slowly() {
             .build();
         handle.attach(socket.fd(), peer);
 
-        RuntimeInner::simulated(fake).block_on::<PeerRing, _>(echo(socket), None, |run| run());
+        RuntimeInner::simulated(fake).block_on::<PeerRing, _>(echo(socket), |run| run());
 
         report.borrow().assert_finished();
         assert!(
@@ -897,7 +890,6 @@ fn two_peers(seed: u64) -> Fingerprint {
                 server.await;
             }
         },
-        None,
         |run| run(),
     );
 
@@ -982,8 +974,7 @@ fn guarded(
     let (peer, report) = peer.build();
     handle.attach(fd, peer);
     let ended =
-        RuntimeInner::simulated(fake)
-            .block_on::<PeerRing, _>(guarded_echo(socket), None, |run| run());
+        RuntimeInner::simulated(fake).block_on::<PeerRing, _>(guarded_echo(socket), |run| run());
     let elapsed = handle.clock().unwrap().elapsed();
     (ended, report, handle.reads(fd).concat(), elapsed)
 }
@@ -1032,7 +1023,7 @@ fn a_peer_that_vanishes_hangs_a_server_without_a_timeout() {
         .build();
     handle.attach(socket.fd(), peer);
 
-    RuntimeInner::simulated(fake).block_on::<PeerRing, _>(echo(socket), None, |run| run());
+    RuntimeInner::simulated(fake).block_on::<PeerRing, _>(echo(socket), |run| run());
 }
 
 #[test]
@@ -1147,7 +1138,6 @@ fn a_reader_gets_every_byte_sent_before_a_cut_and_then_the_reset() {
                     }
                 }
             },
-            None,
             |run| run(),
         );
 
@@ -1219,7 +1209,7 @@ fn a_dialogue_notes_its_steps_and_faults_in_the_journal() {
         .build();
     handle.attach(fd, peer);
 
-    RuntimeInner::simulated(fake).block_on::<PeerRing, _>(guarded_echo(socket), None, |run| run());
+    RuntimeInner::simulated(fake).block_on::<PeerRing, _>(guarded_echo(socket), |run| run());
 
     let text = handle.journal_text(&[fd], None).expect("journal on");
     for note in [

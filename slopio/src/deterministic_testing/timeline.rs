@@ -15,6 +15,7 @@ use super::fds::FdKind;
 use super::files::FileMeta;
 use super::scenario::{Batch, Flow, Scripted};
 use super::sqe::Sqe;
+use crate::runtime::signals::Signal;
 
 /// What an op completes with.
 #[derive(Clone, Debug)]
@@ -98,6 +99,9 @@ pub enum Item {
     },
     /// Ask an actor again for the ops waiting on it.
     Wake { fd: RawFd },
+    /// An OS signal, posted to the ring as the signal thread's MSG_RING would
+    /// post it: a completion no op of the program asked for.
+    Signal { signal: Signal },
 }
 
 struct Scheduled {
@@ -162,6 +166,14 @@ impl Timeline {
     pub fn take_due(&mut self, now: Nanos) -> Vec<Item> {
         let cut = self.scheduled.partition_point(|s| s.due <= now);
         self.scheduled.drain(..cut).map(|s| s.item).collect()
+    }
+
+    /// Signals scheduled and not yet posted.
+    pub fn signals(&self) -> usize {
+        self.scheduled
+            .iter()
+            .filter(|s| matches!(s.item, Item::Signal { .. }))
+            .count()
     }
 
     /// The ops scheduled, in order; actor events are not ops.

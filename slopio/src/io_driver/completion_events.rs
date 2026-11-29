@@ -2,7 +2,7 @@ use io_uring::cqueue::{self, buffer_select};
 use libc::ECANCELED;
 
 use super::{
-    ErasedMessage, IO_MULTI, IO_REPLY_SIGNAL, MsgPtrUserData, MultiOpState,
+    ErasedMessage, IO_MULTI, IO_OS_SIGNAL, IO_REPLY_SIGNAL, MsgPtrUserData, MultiOpState,
     MultishotCompletionEvent, OpMetadata, PeerUserData, SingleOpState, TAG_IGNORED, TAG_IO,
     TAG_MESSAGE, TAG_MSG_PTR, UserData,
 };
@@ -36,6 +36,11 @@ pub(crate) enum Event {
     /// index rides in `slab_index`; `status` is the CQE `res`.
     ReplySignal {
         status: i32,
+    },
+    /// An OS signal, posted by the thread that takes the process's signals.
+    /// Carries no slab entry; `signo` is the CQE `res`.
+    OsSignal {
+        signo: i32,
     },
 }
 
@@ -89,6 +94,7 @@ impl CompletionEvent {
                 };
                 let event = match ud.io_kind() {
                     IO_REPLY_SIGNAL => Event::ReplySignal { status: data.result },
+                    IO_OS_SIGNAL => Event::OsSignal { signo: data.result },
                     kind /* IO_MULTI or IO_SINGLE */ => {
                         // EBADF on a descriptor the runtime owns means an SQE named a
                         // closed fd: fd ownership is broken. On a descriptor the caller
@@ -128,7 +134,6 @@ pub(crate) enum SingleProcessResult {
     CancelComplete,
     /// CQE for a non-terminal link in a chain — slab entry should be reaped.
     LinkCompleted,
-    Shutdown,
     CancelledRecycling {
         id: u16,
         bgid: u16,
@@ -205,7 +210,6 @@ pub(crate) fn process_single(op_state: &mut SingleOpState, data: CQEData) -> Sin
             SingleProcessResult::Completed
         }
         SingleOpState::Ended(_) => SingleProcessResult::InvalidState("received CQE for ended op"),
-        SingleOpState::Signal(_) => SingleProcessResult::Shutdown,
         SingleOpState::LinkedSent(_next) => SingleProcessResult::LinkCompleted,
         SingleOpState::CancelledOpen { .. } => {
             if data.result >= 0 {

@@ -31,8 +31,6 @@ pub use runtime::{
 };
 pub use task::Handle;
 
-use runtime::eventfd;
-
 /// Re-exports used by `define_buf_ring!`-generated code. Not part of the
 /// public API; callers should not rely on items here directly.
 #[doc(hidden)]
@@ -90,7 +88,7 @@ fn main_thread_on<R: BufRingSet, T: Telemetry, F: Future>(
     f: F,
 ) -> F::Output {
     ignore_sigpipe();
-    RuntimeInner::with_options(options).block_on::<R, F>(f, None, |run| telemetry.install(run))
+    RuntimeInner::with_options(options).block_on::<R, F>(f, |run| telemetry.install(run))
 }
 
 /// Set `SIGPIPE`'s disposition to `SIG_IGN` for the whole process.
@@ -120,37 +118,6 @@ fn ignore_sigpipe() {
                 std::io::Error::last_os_error()
             );
         }
-    });
-}
-
-fn block_signals_for_thread() {
-    unsafe {
-        let mut mask: libc::sigset_t = std::mem::zeroed();
-        libc::sigemptyset(&mut mask);
-        libc::sigaddset(&mut mask, libc::SIGTERM);
-        libc::sigaddset(&mut mask, libc::SIGINT);
-
-        let result = libc::pthread_sigmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut());
-        if result != 0 {
-            panic!("pthread_sigmask failed with error {result}");
-        }
-    }
-}
-
-fn setup_sig_handling(fds: Vec<i32>) {
-    std::thread::spawn(move || unsafe {
-        let mut mask: libc::sigset_t = std::mem::zeroed();
-        libc::sigemptyset(&mut mask);
-        libc::sigaddset(&mut mask, libc::SIGTERM);
-        libc::sigaddset(&mut mask, libc::SIGINT);
-
-        let mut sig: libc::c_int = 0;
-        libc::sigwait(&mask, &mut sig);
-        for fd in fds {
-            eventfd::signal_eventfd(fd, sig as u64);
-        }
-        std::thread::sleep(std::time::Duration::from_secs(30));
-        std::process::exit(1);
     });
 }
 

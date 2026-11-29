@@ -59,7 +59,6 @@ fn held_buffers_are_replaced_from_the_reserve() {
             assert_eq!(Reserved::usage(), usage(0, 0, 4));
             held.iter().map(|buffer| buffer.bid()).collect::<Vec<_>>()
         },
-        None,
         |run| run(),
     );
 
@@ -87,7 +86,6 @@ fn a_released_buffer_fills_a_hole_and_the_next_goes_to_the_reserve() {
             drop(b);
             assert_eq!(Reserved::usage(), usage(2, 2, 0), "a full ring does not");
         },
-        None,
         |run| run(),
     );
 }
@@ -123,7 +121,6 @@ fn a_pool_held_whole_runs_dry_then_recovers() {
             let chunk = recv.next().await.expect("a chunk").expect("no error");
             chunk.as_ref().to_vec()
         },
-        None,
         |run| run(),
     );
 
@@ -152,7 +149,6 @@ fn a_stream_dropped_mid_flight_is_cancelled_and_accounted() {
             settle().await;
             assert_eq!(Reserved::usage().in_flight, 0);
         },
-        None,
         |run| run(),
     );
 

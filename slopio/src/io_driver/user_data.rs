@@ -14,7 +14,11 @@ pub(crate) const TAG_MSG_PTR: u8 = 0b11;
 /// [`TAG_IO`]. `Single` MUST stay 0 (see the invariant on [`UserData`]).
 pub(crate) const IO_SINGLE: u8 = 0b00;
 pub(crate) const IO_MULTI: u8 = 0b01;
-// 0b10 is free.
+/// Not an IO op at all: an OS signal, posted over MSG_RING by the thread that
+/// takes the process's signals. The signal number is the CQE `res`; `index`
+/// is unused. Like [`IO_REPLY_SIGNAL`] it carries no pointer and names no
+/// slab entry, so there is nothing to reclaim on arrival.
+pub(crate) const IO_OS_SIGNAL: u8 = 0b10;
 /// Not an IO op at all: a pointer-free reply-slot wakeup posted by a peer over
 /// MSG_RING. It lives in this sub-tag space because the four top-level tags are
 /// already allocated, and it fits naturally — the 60-bit `index` field carries
@@ -122,6 +126,13 @@ impl UserData {
             .with_index(slot)
             .with_io_kind(IO_REPLY_SIGNAL)
             .with_tag(TAG_IO)
+    }
+
+    /// `user_data` for an OS signal delivered to this worker. See
+    /// [`IO_OS_SIGNAL`]; the signal number travels in the CQE `res`.
+    #[inline]
+    pub const fn os_signal() -> Self {
+        Self::new().with_io_kind(IO_OS_SIGNAL).with_tag(TAG_IO)
     }
 
     /// Standalone entry whose completion is dropped on arrival — linked

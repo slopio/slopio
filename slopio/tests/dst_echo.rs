@@ -351,7 +351,6 @@ fn run_at<R: BufRingSpec>(
             }
             served
         },
-        None,
         |run| run(),
     );
 

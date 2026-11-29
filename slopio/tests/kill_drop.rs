@@ -74,7 +74,6 @@ fn kill_after_a_managed_recv_completed_gives_the_buffer_back() {
             }
             held.len()
         },
-        None,
         |run| run(),
     );
 

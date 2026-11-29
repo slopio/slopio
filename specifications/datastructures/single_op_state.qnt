@@ -16,8 +16,6 @@ module single_op_state {
     | Notif(int)
     // The result, waiting for the poll that will take it.
     | Ended(int)
-    // The shutdown eventfd read. Goes nowhere.
-    | Signal
     // Owns the keepalive buffer and the parked fd until the late CQE.
     | Cancelled
 
@@ -70,9 +68,6 @@ module single_op_state {
 
   action init = all { state' = Init, owed' = true, woken' = 0 }
 
-  /// `push_signal_op` starts its slot here instead.
-  action initSignal = all { state' = Signal, owed' = true, woken' = 0 }
-
   // --------------------------------------------------------------------
   // Events
   //
@@ -96,7 +91,6 @@ module single_op_state {
     cqeOnSent(more, result),
     cqeOnNotif,
     cqeOnCancelled,
-    cqeOnSignal,
   }
 
   /// `more` is `IORING_CQE_F_MORE` — a zero-copy send whose buffer the kernel
@@ -125,16 +119,6 @@ module single_op_state {
     owed,
     state == Cancelled,
     state' = Cancelled,
-    woken' = woken,
-    owed' = false,
-  }
-
-  /// `SingleProcessResult::Shutdown`: the driver flips a flag and nothing
-  /// removes the slot. One entry, held for the life of the process.
-  action cqeOnSignal = all {
-    owed,
-    state == Signal,
-    state' = Signal,
     woken' = woken,
     owed' = false,
   }
@@ -178,7 +162,7 @@ module single_op_state {
   /// Mirrors the `unreachable!` in `poll_op`: the states with no arm are
   /// exactly the ones no future can reach with a token in hand.
   pure val unpollableStatesAreTheUnreachableOnes =
-    not(pollable(Cancelled)) and not(pollable(Signal))
+    not(pollable(Cancelled))
 
   val opStateInvariants = all {
     endedMeansNothingIsOwed,
@@ -228,10 +212,4 @@ module single_op_state {
       .then(poll)
       .then(cqe(false, 5))
       .expect(not(cancellable(state)) and reapable(state, owed))
-
-  /// The shutdown slot completes and is never reapable: nothing removes it.
-  run signalSlotIsNeverReapedTest =
-    initSignal
-      .then(cqe(false, 8))
-      .expect(state == Signal and not(owed) and not(reapable(state, owed)))
 }

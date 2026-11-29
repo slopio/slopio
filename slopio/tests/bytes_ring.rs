@@ -25,7 +25,6 @@ fn with_reads<const N: usize>(
     handle.on_multishot_read(socket.fd(), chunks.map(ReadEvent::data));
     RuntimeInner::simulated(fake).block_on::<Small, _>(
         async move { body(MultiRecv::<Small>::new(socket)).await },
-        None,
         |run| run(),
     );
 }

@@ -1,6 +1,5 @@
 use std::cell::{Cell, UnsafeCell};
 use std::collections::VecDeque;
-use std::os::fd::RawFd;
 use std::pin::pin;
 use std::sync::Arc;
 use std::task::{Context, RawWaker, RawWakerVTable, Waker};
@@ -10,12 +9,11 @@ use crate::io_driver::{
     BufRingSet, Endpoint, ErasedMessage, Header, IODriver, Message, PeerMessage,
 };
 use crate::runtime::time::TimeDriver;
+use crate::scoped_thread_local;
 use crate::task::{Handle, TypeAgnosticTask, new_task};
-use crate::{runtime, scoped_thread_local};
 
 pub use options::{NetOptions, RuntimeOptions, ThreadOptions, thread_options};
 
-pub mod eventfd;
 pub mod join;
 mod options;
 pub mod peers;
@@ -23,6 +21,7 @@ pub mod processes;
 pub mod repeat;
 pub mod retry;
 pub mod select;
+pub mod signals;
 pub mod time;
 
 /// Yields control back to the scheduler for one iteration, then resumes.
@@ -156,7 +155,6 @@ impl RuntimeInner {
     pub fn block_on<R: BufRingSet, F: Future>(
         self,
         f: F,
-        event_fd: Option<RawFd>,
         wrap: impl FnOnce(Box<dyn FnOnce() -> F::Output + '_>) -> F::Output,
     ) -> F::Output {
         // SAFETY: the vtable ignores the data pointer, so any clone stays valid.
@@ -173,9 +171,6 @@ impl RuntimeInner {
                         // rendezvous, so every worker's fd is visible before
                         // any task runs. No-op under `main_thread` (no peers).
                         self.io_driver.publish_self(thread_id);
-                        if let Some(fd) = event_fd {
-                            runtime::eventfd::register_eventfd_read(fd);
-                        }
                         let mut pinned_f = pin!(f);
                         loop {
                             loop {
@@ -276,7 +271,7 @@ pub fn thread_id() -> usize {
 }
 
 pub fn main_thread<F: Future>(f: F) -> F::Output {
-    RuntimeInner::default().block_on::<(), F>(f, None, |run| run())
+    RuntimeInner::default().block_on::<(), F>(f, |run| run())
 }
 
 pub fn now() -> std::time::SystemTime {

@@ -145,3 +145,13 @@ required-features = ["simulation"]
 [[test]]
 name = "spawn_next"
 required-features = ["simulation"]
+
+[[test]]
+name = "dst_signals"
+required-features = ["simulation"]
+
+# Runs the topology in `main`: a harness thread that does not block the
+# signals would be picked to receive one, and die of it.
+[[test]]
+name = "os_signals_test"
+harness = false

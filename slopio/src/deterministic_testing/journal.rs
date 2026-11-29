@@ -20,6 +20,7 @@ use std::time::Duration;
 use io_uring::opcode;
 
 use super::fake_ring::Peer;
+use crate::runtime::signals::Signal;
 
 /// One thing the ring saw happen.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +65,8 @@ pub enum Event {
     Peer { fd: RawFd, peer: Peer },
     /// An actor's own words.
     Note { fd: RawFd, text: String },
+    /// The signal thread posted an OS signal to the ring.
+    Signal { signal: Signal },
 }
 
 /// What an actor answered, by size rather than content.
@@ -100,7 +103,7 @@ impl Entry {
             | Event::Peer { fd, .. }
             | Event::Note { fd, .. } => Some(*fd),
             Event::Complete { fd, .. } => *fd,
-            Event::Cancel { .. } => None,
+            Event::Cancel { .. } | Event::Signal { .. } => None,
         };
         // A cancel names no descriptor: -1.
         fd.filter(|fd| *fd >= 0)
@@ -155,7 +158,13 @@ impl Journal {
 pub fn render(entries: &[Entry], fds: &[RawFd], last: Option<usize>) -> String {
     let picked: Vec<&Entry> = entries
         .iter()
-        .filter(|e| fds.is_empty() || e.fd().is_some_and(|fd| fds.contains(&fd)))
+        // A signal is about the whole worker, so it shows whichever
+        // descriptors were picked.
+        .filter(|e| {
+            fds.is_empty()
+                || matches!(e.event, Event::Signal { .. })
+                || e.fd().is_some_and(|fd| fds.contains(&fd))
+        })
         .collect();
     let skip = last.map_or(0, |n| picked.len().saturating_sub(n));
     let mut text = String::new();
@@ -217,6 +226,7 @@ impl fmt::Display for Event {
             Event::Kernel { fault, .. } => write!(f, "kernel   {fault}"),
             Event::Peer { peer, .. } => write!(f, "peer     {peer:?}"),
             Event::Note { text, .. } => write!(f, "note     {text}"),
+            Event::Signal { signal } => write!(f, "signal   {signal:?} posted"),
         }
     }
 }

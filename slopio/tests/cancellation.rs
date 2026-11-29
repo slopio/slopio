@@ -65,7 +65,6 @@ fn a_read_dropped_in_flight_leaves_nothing_behind() {
             select(read, Sleep::during(Duration::from_millis(1))).await;
             settle().await;
         },
-        None,
         |run| run(),
     );
 
@@ -97,7 +96,6 @@ fn a_dropped_read_hands_its_delivery_back_to_the_scenario() {
             .await;
             settle().await;
         },
-        None,
         |run| run(),
     );
 
@@ -133,7 +131,6 @@ fn a_send_dropped_in_flight_outlives_its_own_future() {
             );
             settle().await;
         },
-        None,
         |run| run(),
     );
 
@@ -160,7 +157,6 @@ fn a_zero_copy_gather_send_dropped_in_flight_outlives_its_own_future() {
             );
             settle().await;
         },
-        None,
         |run| run(),
     );
 
@@ -190,7 +186,6 @@ fn a_multishot_dropped_in_flight_is_cancelled() {
             settle().await;
             bytes
         },
-        None,
         |run| run(),
     );
 
@@ -215,7 +210,6 @@ fn block_on_waits_out_a_multishot_dropped_as_the_root_returns() {
             let mut recv = MultiRecv::<CancelRing>::new(socket);
             drop(recv.next().await.expect("a chunk").expect("no error"));
         },
-        None,
         |run| run(),
     );
 
@@ -244,7 +238,6 @@ fn block_on_waits_out_a_read_dropped_as_the_root_returns() {
             .await;
             assert!(matches!(raced, SelectResult::Second(_)));
         },
-        None,
         |run| run(),
     );
 
@@ -298,7 +291,6 @@ fn a_stream_dropped_mid_batch_gives_the_ring_its_buffers_back() {
             }
             held.len()
         },
-        None,
         |run| run(),
     );
 
@@ -341,7 +333,6 @@ fn a_task_still_parked_on_a_read_leaks_it() {
             Sleep::during(Duration::from_millis(1)).await;
             true
         },
-        None,
         |run| run(),
     );
 

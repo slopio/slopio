@@ -45,7 +45,6 @@ fn with_sockets<S: BufRingSpec, const N: usize>(
     }
     RuntimeInner::simulated(fake).block_on::<S, _>(
         async move { body(sockets.map(MultiRecv::<S>::new)).await },
-        None,
         |run| run(),
     );
 }

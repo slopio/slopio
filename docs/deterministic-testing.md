@@ -20,7 +20,6 @@ handle.on_read(socket.fd(), ReadEvent::data(b"hello"));
 
 let (result, buf) = RuntimeInner::simulated(fake).block_on::<(), _>(
     async move { socket_recv(&socket, vec![0u8; 32]).await },
-    None,
     |run| run(),
 );
 
@@ -132,12 +131,44 @@ Faults that come from the kernel rather than the peer are the ring's to draw: `F
 
 The report names the fault that struck in `fault`. `assert_ok` accepts a dialogue that either finished or was cut short by a fault, but never one that saw a wrong reply, so a test can hold healthy connections to the whole conversation and faulted ones to ending cleanly.
 
+## Signals
+
+A topology blocks its signal set (`SIGTERM`, `SIGINT`, and what `Topology::signals` adds) in every thread. One thread takes each signal with `sigwait` and posts it to every worker's ring as a MSG_RING completion carrying the signal number. The simulator posts that same completion, so everything from there on is the runtime's real code: the signal inbox, the `Signals` stream, and the default for a worker with no stream.
+
+```rust
+let (fake, handle) = FakeRing::builder()
+    .virtual_time()
+    .signals(&[Signal::Hup])
+    .build();
+handle.signal_after(Signal::Hup, Duration::from_secs(3));
+handle.signal_after(Signal::Term, Duration::from_millis(9500));
+
+RuntimeInner::simulated(fake).block_on::<(), _>(
+    async {
+        let mut signals = signals();
+        while let Some(signal) = signals.next().await {
+            match signal {
+                Signal::Hup => reload().await,
+                _ => break,
+            }
+        }
+    },
+    |run| run(),
+);
+```
+
+- **`.signals(&[..])`** on the builder declares what the simulated topology takes besides `SIGTERM` and `SIGINT`, as `Topology::signals` does. Posting any other signal panics: in production the kernel's default action would end the process.
+- **`signal(s)`** posts at the ring's next wait, **`signal_after(s, d)`** after `d` counted from now, and **`signal_between(s, min, max)`** after a delay drawn by the seed. Signals due at one instant arrive in the order they were declared, in one drain.
+- A signal not yet posted when the run ends counts in `scenario_remaining`. The journal records each one as it is posted, whatever descriptors `journal_text` was asked about.
+
+What a worker does with a signal is the runtime's: with no `Signals` stream, `SIGTERM` and `SIGINT` raise the shutdown flag and anything else is dropped; with one, the stream gets every signal, a repeat it has not yielded yet merged into one, and the handler calls `request_shutdown` when it wants to stop. The flag still wakes nobody, so only code that runs and looks at it stops. `tests/dst_signals.rs` pins each of these, including an accept loop in a spawned task that never sees `SIGTERM`. The signal thread itself, `sigwait` and its MSG_RING posts, needs a real kernel: `tests/os_signals_test.rs`.
+
 ## Choosing when things happen
 
 By default a completion lands as soon as the runtime next waits on the ring, in submission order. Nothing invents latency. When a test needs an interleaving, it says so:
 
 - **`.after(duration)`** holds a completion back. This is how you write "the read lands after the timeout" or "the second chunk arrives ten seconds later".
-- **`.after_between(min, max)`** draws the delay from a range. Along with how a flow splits and spaces its drains, this is the only randomness in the simulator. Both happen only where a test asks for them, and both are fixed by the seed given to the builder, so a failing run can be replayed exactly.
+- **`.after_between(min, max)`** draws the delay from a range. Along with how a flow splits and spaces its drains, and `signal_between`, this is the only randomness in the simulator. Both happen only where a test asks for them, and both are fixed by the seed given to the builder, so a failing run can be replayed exactly.
 - **Batches.** Completions declared together in one `vec![...]` inside a multishot sequence land in the same drain of the completion queue, so the task sees them without going back to the event loop. Completions declared apart land in separate drains, with the program making progress in between. The difference is observable and worth stating rather than leaving to chance.
 
 ## Virtual time

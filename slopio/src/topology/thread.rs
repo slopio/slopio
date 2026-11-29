@@ -1,4 +1,3 @@
-use std::os::fd::RawFd;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
@@ -17,7 +16,6 @@ pub(super) struct Start<T> {
     pub options: RuntimeOptions,
     pub sq_cpu: Option<usize>,
     pub telemetry: Arc<T>,
-    pub event_fd: RawFd,
     pub peers: Arc<PeerTable>,
 }
 
@@ -73,7 +71,6 @@ where
         options,
         sq_cpu,
         telemetry,
-        event_fd,
         peers,
     } = start;
     let n = ctx.thread_id;
@@ -85,9 +82,6 @@ where
         fut.await
     };
     let sq_cpu = sq_cpu.map(|cpu| cpu as u32);
-    RuntimeInner::with_peers(n, cpu, peers, options, sq_cpu).block_on::<R, _>(
-        fut,
-        Some(event_fd),
-        |run| telemetry.install(run),
-    )
+    RuntimeInner::with_peers(n, cpu, peers, options, sq_cpu)
+        .block_on::<R, _>(fut, |run| telemetry.install(run))
 }

@@ -34,7 +34,6 @@ fn a_transient_error_re_arms_the_stream() {
             let end = recv.next().await.is_none();
             (got.as_ref().to_vec(), end)
         },
-        None,
         |run| run(),
     );
 
@@ -67,7 +66,6 @@ fn a_dry_ring_reports_once_then_re_arms_when_a_buffer_returns() {
             let end = recv.next().await.is_none();
             (dry, got.as_ref().to_vec(), end)
         },
-        None,
         |run| run(),
     );
 
@@ -95,7 +93,6 @@ fn eof_stays_eof_without_re_arming() {
             }
             ends
         },
-        None,
         |run| run(),
     );
 
@@ -129,7 +126,6 @@ fn a_fatal_error_is_reported_once_and_ends_the_stream() {
             }
             (reset, ends)
         },
-        None,
         |run| run(),
     );
 
@@ -162,7 +158,6 @@ fn a_burst_past_the_queue_bound_pauses_and_resumes_in_order() {
             }
             got
         },
-        None,
         |run| run(),
     );
 
@@ -210,7 +205,6 @@ fn held_while_unpolled(limit: Option<usize>) -> (usize, Vec<Vec<u8>>, Vec<Vec<u8
             })
             .await
         },
-        None,
         |run| run(),
     );
     (held, got, chunks)
@@ -263,7 +257,6 @@ fn an_accept_reports_emfile_and_re_arms_then_ends_on_a_fatal_error() {
             assert!(accept.next().await.is_none());
             seen
         },
-        None,
         |run| run(),
     );
 
@@ -324,7 +317,6 @@ fn a_stopped_stream_yields_what_it_read_and_hands_the_socket_back_whole() {
             let rest = rest_of::<BurstRing>(recv.into_inner()).await;
             (first, drained, rest)
         },
-        None,
         |run| run(),
     );
 
@@ -370,7 +362,6 @@ fn stopping_a_stream_that_is_pausing_loses_none_of_the_burst() {
             }
             (got, rest)
         },
-        None,
         |run| run(),
     );
 
@@ -394,7 +385,6 @@ fn a_stream_stopped_before_its_first_poll_reads_nothing() {
             assert!(recv.next().await.is_none());
             rest_of::<BurstRing>(recv.into_inner()).await
         },
-        None,
         |run| run(),
     );
 
@@ -423,7 +413,6 @@ fn a_stopped_stream_still_reports_a_fatal_error() {
             );
             (reset, recv.next().await.is_none())
         },
-        None,
         |run| run(),
     );
 
@@ -450,7 +439,6 @@ fn a_stream_stopped_on_a_dry_ring_ends_without_an_error() {
             drop(recv.into_inner());
             end
         },
-        None,
         |run| run(),
     );
 

@@ -13,7 +13,7 @@ use slopio::runtime::RuntimeInner;
 /// observe, and buys the whole file a Miri run.
 pub fn on_runtime<F: Future>(future: F) -> F::Output {
     let (fake, _handle) = FakeRing::builder().virtual_time().build();
-    RuntimeInner::simulated(fake).block_on::<(), _>(future, None, |run| run())
+    RuntimeInner::simulated(fake).block_on::<(), _>(future, |run| run())
 }
 
 /// Shrink a loop count under Miri.
