@@ -2,6 +2,7 @@
 members = [
     "slopio",
     "slopio-ebpf-balancer",
+    "hot_reload",
 ]
 resolver = "2"
 

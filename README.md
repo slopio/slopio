@@ -45,6 +45,7 @@ Use `thread_per_core` instead of `main_thread` to run one such loop per core, wi
 | Crate | Role |
 |-------|------|
 | `slopio` | The runtime: entry points and topologies, tasks, the io_uring driver, timers, channels, `Bytes`, messaging, the machine reader, HTTP types, tracing and the simulator. See [architecture](docs/architecture.md) for its modules. |
+| `slopio-hot-reload` (`hot_reload/`) | Reloads a worker's configuration on `SIGHUP`, all or nothing: each component prepares its new state, then every one commits or none does. Built on the runtime's signal stream; every worker reloads its own copy. |
 | `slopio-ebpf-balancer` | Optional eBPF program steering QUIC connections to the right core under `SO_REUSEPORT`, behind the `ebpf_balancer` feature. Apart because it compiles C with `clang`. |
 
 ## Building and testing
@@ -58,6 +59,7 @@ The simulated suites run the runtime against a scripted kernel and need the `sim
 
 ```sh
 cargo test -p slopio --features simulation --test simulated_runtime --test cancellation
+cargo test -p slopio-hot-reload --features simulation
 ```
 
 Those same suites run under Miri; the exact flags are in the header of each test file.

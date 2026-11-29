@@ -269,6 +269,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "slopio-hot-reload"
+version = "0.1.1"
+dependencies = [
+ "slopio",
+]
+
+[[package]]
 name = "smallvec"
 version = "1.16.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

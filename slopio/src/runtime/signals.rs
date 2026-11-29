@@ -94,6 +94,12 @@ pub fn request_shutdown() {
     IO_DRIVER.with(|d| d.request_shutdown());
 }
 
+/// Whether this worker's shutdown flag is up: an unhandled `SIGTERM` or
+/// `SIGINT`, or a call to [`request_shutdown`].
+pub fn shutdown_requested() -> bool {
+    IO_DRIVER.with(|d| d.shutdown())
+}
+
 /// The stream [`signals`] returns. Never ends.
 ///
 /// A signal that arrives again before the stream has yielded it is yielded

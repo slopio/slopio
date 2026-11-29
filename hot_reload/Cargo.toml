@@ -1,0 +1,25 @@
+[package]
+name = "slopio-hot-reload"
+description = "Reload a slopio worker's configuration on a signal, all or nothing"
+keywords = ["slopio", "reload", "configuration", "sighup"]
+categories = ["asynchronous", "config"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "hot_reload"
+
+[dependencies]
+slopio = { path = "../slopio", version = "0.1.1" }
+
+[features]
+# The tests run on slopio's simulated ring. A feature rather than a
+# dev-dependency's: that one would turn the simulator on for every crate in
+# `cargo test --workspace`, and the build without it would go untested.
+simulation = ["slopio/simulation"]
+
+[[test]]
+name = "reload"
+required-features = ["simulation"]

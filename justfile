@@ -9,7 +9,7 @@ MIRIFLAGS := "-Zmiri-disable-isolation -Zmiri-permissive-provenance -Zmiri-tree-
 # Every suite that runs without a kernel. Naming them is not optional: with no
 # `--test`, Miri also builds the lib's inline unit tests, which open a real
 # io_uring and take the whole run down with an unsupported syscall.
-MIRI_SUITES := "--test channels --test channels_unbounded --test channels_bounded --test channels_vec --test channels_mpsc --test fake_ring --test simulated_runtime --test simulated_files --test cancellation --test kill --test kill_drop --test task_free --test multishot_rearm --test root_waker --test buf_ring_reserve --test dst_echo --test actors --test spawn_next --test bytes_ring --test buf_ring_incremental"
+MIRI_SUITES := "--test channels --test channels_unbounded --test channels_bounded --test channels_vec --test channels_mpsc --test fake_ring --test simulated_runtime --test simulated_files --test cancellation --test kill --test kill_drop --test task_free --test multishot_rearm --test root_waker --test buf_ring_reserve --test dst_echo --test actors --test spawn_next --test bytes_ring --test buf_ring_incremental --test dst_signals"
 
 # Launch Tempo + Grafana, then run the HTTP example
 dev: observability
@@ -84,6 +84,7 @@ miri-setup:
 # Every kernel-free suite against the simulated ring, without Miri
 test-sim *args:
     cargo test -p slopio --features simulation {{MIRI_SUITES}} {{args}}
+    cargo test -p slopio-hot-reload --features simulation {{args}}
 
 # Check every Miri-able suite for undefined behaviour and leaks
 miri *args:
