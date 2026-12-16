@@ -1919,6 +1919,11 @@ impl FakeRing {
                 continue;
             }
             if let Some(result) = control(&sqe) {
+                // A new socket is a descriptor handed to the runtime, like an
+                // accepted one; one put in a slot is not.
+                if sqe.opcode == OP_SOCKET && file_index(&sqe).is_none() && result >= 0 {
+                    state.opened.push(result);
+                }
                 state.cq.push_back(Completion {
                     user_data: sqe.user_data,
                     result,

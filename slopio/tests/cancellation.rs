@@ -339,3 +339,55 @@ fn a_task_still_parked_on_a_read_leaks_it() {
     assert!(done);
     let _ = handle.inflight();
 }
+
+/// Poll `fut` `polls` times, one loop turn apart, then drop it. True if it
+/// finished first.
+async fn drop_after_polls<F: std::future::Future>(fut: F, polls: usize) -> bool {
+    let mut fut = std::pin::pin!(fut);
+    for i in 0..polls {
+        if i > 0 {
+            slopio::runtime::yield_now().await;
+        }
+        let ready = std::future::poll_fn(|cx| std::task::Poll::Ready(fut.as_mut().poll(cx)))
+            .await
+            .is_ready();
+        if ready {
+            return true;
+        }
+    }
+    false
+}
+
+/// A connect is three ops one after another: `SOCKET`, the `TCP_NODELAY`
+/// setsockopt, `CONNECT`. Dropped after one poll the socket is not even
+/// submitted; after two the setsockopt is queued; after three the connect is;
+/// after four the connect waits in the ring for a peer that never answers.
+/// Each way, the socket is closed and nothing stays in flight.
+#[test]
+fn a_connect_dropped_between_any_two_of_its_steps_leaves_nothing_behind() {
+    use slopio::io_driver::operations::sockets::connect::connect_tcp;
+
+    for polls in 1..=4 {
+        let (fake, handle) = simulated();
+        RuntimeInner::simulated(fake).block_on::<(), _>(
+            async move {
+                let addr = "127.0.0.1:9".parse().unwrap();
+                let finished = drop_after_polls(connect_tcp(addr), polls).await;
+                assert!(!finished, "nobody answers the connect");
+                settle().await;
+            },
+            |run| run(),
+        );
+        let opened = handle.opened_fds();
+        assert_eq!(opened.len(), 1, "after {polls} polls: {opened:?}");
+        assert!(
+            opened.iter().all(|&fd| !is_open(fd)),
+            "after {polls} polls the socket {opened:?} is still open",
+        );
+        assert!(
+            handle.inflight().is_empty(),
+            "after {polls} polls: {:?} in flight",
+            handle.inflight(),
+        );
+    }
+}
