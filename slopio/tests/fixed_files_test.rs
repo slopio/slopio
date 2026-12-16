@@ -74,3 +74,52 @@ fn a_table_above_the_descriptor_limit_is_refused_at_startup() {
     let above = u32::try_from(limit.rlim_cur + 1).expect("a limit that fits a u32");
     main_thread_with_options::<(), _>(with_slots(above).into(), async {});
 }
+
+/// Any entry that points at no memory: a slot op, whose result is a number.
+struct Raw(Entry);
+
+// SAFETY: as for `DirectSocket`: no memory, no fd, nothing to close.
+unsafe impl OpState for Raw {
+    fn entry(&mut self) -> Entry {
+        self.0.clone()
+    }
+
+    fn into_keepalive(self) -> Option<Box<dyn Any>> {
+        None
+    }
+}
+
+async fn run(entry: Entry) -> i32 {
+    match Op::new(Raw(entry)).await.0 {
+        Ok(n) => n as i32,
+        Err(e) => -e.raw_os_error().expect("an errno"),
+    }
+}
+
+/// The sequence `simulated_file_table.rs` replays against the simulator.
+#[test]
+fn the_kernel_picks_the_next_free_slot_after_the_last_one_touched() {
+    use io_uring::types::Fixed;
+    let at = |slot| {
+        opcode::Socket::new(libc::AF_INET, libc::SOCK_STREAM, 0)
+            .file_index(Some(DestinationSlot::try_from_slot_target(slot).unwrap()))
+            .build()
+    };
+    let auto = || DirectSocket.entry();
+    let close = |slot| opcode::Close::new(Fixed(slot)).build();
+    main_thread_with_options::<(), _>(with_slots(4).into(), async move {
+        assert_eq!(run(auto()).await, 0);
+        assert_eq!(run(auto()).await, 1);
+        assert_eq!(run(close(0)).await, 0);
+        assert_eq!(run(auto()).await, 0);
+        assert_eq!(run(close(1)).await, 0);
+        assert_eq!(run(at(3)).await, 0);
+        assert_eq!(run(auto()).await, 1);
+        assert_eq!(run(close(0)).await, 0);
+        assert_eq!(run(close(1)).await, 0);
+        assert_eq!(run(auto()).await, 1);
+        assert_eq!(run(at(5)).await, -libc::EINVAL);
+        assert_eq!(run(close(9)).await, -libc::EINVAL);
+        assert_eq!(run(close(0)).await, -libc::EBADF);
+    });
+}

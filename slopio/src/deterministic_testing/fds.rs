@@ -46,6 +46,12 @@ struct Table {
     next_fd: RawFd,
     next_port: u16,
     open: HashMap<RawFd, Open>,
+    /// The ring's registered file table, `RingOptions::fixed_files` long:
+    /// what each slot holds. Empty when the ring registered none.
+    slots: Vec<Option<FdKind>>,
+    /// Where the kernel's search for a free slot starts: just past the last
+    /// slot filled, or at the last slot emptied.
+    alloc_hint: usize,
 }
 
 thread_local! {
@@ -53,6 +59,8 @@ thread_local! {
         next_fd: FIRST_SIMULATED_FD,
         next_port: FIRST_EPHEMERAL_PORT,
         open: HashMap::new(),
+        slots: Vec::new(),
+        alloc_hint: 0,
     });
 }
 
@@ -76,9 +84,11 @@ pub fn open_fds() -> Vec<RawFd> {
     })
 }
 
-/// Restart the numbering for a new ring. Panics if a descriptor is still open:
-/// the previous run on this thread leaked it.
-pub(crate) fn reset() {
+/// Restart the numbering for a new ring, with a file table of `fixed_files`
+/// empty slots. Panics if a descriptor is still open: the previous run on this
+/// thread leaked it. Slots are not checked: the kernel frees the table with
+/// its ring.
+pub(crate) fn reset(fixed_files: u32) {
     let open = open_fds();
     assert!(
         open.is_empty(),
@@ -87,7 +97,90 @@ pub(crate) fn reset() {
     TABLE.with_borrow_mut(|t| {
         t.next_fd = FIRST_SIMULATED_FD;
         t.next_port = FIRST_EPHEMERAL_PORT;
+        t.slots = vec![None; fixed_files as usize];
+        t.alloc_hint = 0;
     });
+}
+
+/// Where an op asks the kernel to put the file it creates, from its sqe's
+/// `file_index`: `None` for a plain descriptor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FileIndex {
+    /// `IORING_FILE_INDEX_ALLOC`: any free slot, whose index is the result.
+    Alloc,
+    /// This slot, replacing whatever it holds; the result is 0.
+    Slot(u32),
+}
+
+impl FileIndex {
+    /// Decode a `file_index` field: 0 is none, `!0` the kernel's choice,
+    /// anything else the slot plus one.
+    pub(crate) fn decode(file_index: u32) -> Option<Self> {
+        match file_index {
+            0 => None,
+            u32::MAX => Some(Self::Alloc),
+            n => Some(Self::Slot(n - 1)),
+        }
+    }
+}
+
+/// Install a new file of `kind` in the table, answering as the kernel does:
+/// `ENXIO` for a named slot and `ENFILE` for any slot without a table,
+/// `EINVAL` past its end, `ENFILE` when none is free.
+pub(crate) fn install(index: FileIndex, kind: FdKind) -> i32 {
+    TABLE.with_borrow_mut(|t| {
+        let nr = t.slots.len();
+        let slot = match index {
+            FileIndex::Slot(_) if nr == 0 => return -libc::ENXIO,
+            FileIndex::Slot(i) if i as usize >= nr => return -libc::EINVAL,
+            FileIndex::Slot(i) => i as usize,
+            // From the hint to the end, then from the start: next fit, not lowest.
+            FileIndex::Alloc => match (t.alloc_hint..nr)
+                .chain(0..t.alloc_hint.min(nr))
+                .find(|&i| t.slots[i].is_none())
+            {
+                Some(i) => i,
+                None => return -libc::ENFILE,
+            },
+        };
+        t.slots[slot] = Some(kind);
+        t.alloc_hint = slot + 1;
+        match index {
+            FileIndex::Alloc => slot as i32,
+            FileIndex::Slot(_) => 0,
+        }
+    })
+}
+
+/// `CLOSE` of a slot: `ENXIO` without a table, `EINVAL` past its end, `EBADF`
+/// if it holds nothing.
+pub(crate) fn close_slot(slot: u32) -> i32 {
+    TABLE.with_borrow_mut(|t| {
+        let slot = slot as usize;
+        if t.slots.is_empty() {
+            return -libc::ENXIO;
+        }
+        match t.slots.get_mut(slot) {
+            None => -libc::EINVAL,
+            Some(None) => -libc::EBADF,
+            Some(held) => {
+                *held = None;
+                t.alloc_hint = slot;
+                0
+            }
+        }
+    })
+}
+
+/// The slots of the ring's file table that hold a file, lowest first.
+pub fn occupied_slots() -> Vec<u32> {
+    TABLE.with_borrow(|t| {
+        t.slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, held)| held.map(|_| i as u32))
+            .collect()
+    })
 }
 
 /// Hand out a fresh descriptor of `kind`. Never reuses a number within a run,

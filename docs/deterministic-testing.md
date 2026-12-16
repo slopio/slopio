@@ -163,6 +163,12 @@ RuntimeInner::simulated(fake).block_on::<(), _>(
 
 What a worker does with a signal is the runtime's: with no `Signals` stream, `SIGTERM` and `SIGINT` raise the shutdown flag and anything else is dropped; with one, the stream gets every signal, a repeat it has not yielded yet merged into one, and the handler calls `request_shutdown` when it wants to stop. The flag still wakes nobody, so only code that runs and looks at it stops. `tests/dst_signals.rs` pins each of these, including an accept loop in a spawned task that never sees `SIGTERM`. The signal thread itself, `sigwait` and its MSG_RING posts, needs a real kernel: `tests/os_signals_test.rs`.
 
+## The registered file table
+
+`FakeRing::builder().fixed_files(n)` gives the ring a table of `n` empty slots, as `RingOptions::fixed_files` reserves on a real one. `SOCKET`, `ACCEPT` and `OPENAT` with a `file_index` put their file in a slot instead of minting a descriptor, so it never appears in `opened_fds`; a `CLOSE` naming a slot empties it, and `occupied_slots()` lists the slots in use. The answers are the kernel's, measured on Linux 7.0: a slot chosen by the kernel is the next free one from where it last filled or emptied one, not the lowest; a named slot replaces what it holds and answers 0; a full table or no table answers `ENFILE` when the kernel chooses and `ENXIO` when the op names a slot; a slot past the end is `EINVAL`, an empty one closed `EBADF`; close-on-exec into a slot is refused with `EINVAL`. `tests/simulated_file_table.rs` replays the sequence that `tests/fixed_files_test.rs` runs on the kernel.
+
+Any other op naming a slot (`IOSQE_FIXED_FILE`) panics: nothing in the runtime does I/O on a slot yet, and an answer the simulator made up would be worse than none. The table is the ring's, so slots still held when a run ends are not a leak, unlike descriptors.
+
 ## Choosing when things happen
 
 By default a completion lands as soon as the runtime next waits on the ring, in submission order. Nothing invents latency. When a test needs an interleaving, it says so:

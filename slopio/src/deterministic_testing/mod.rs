@@ -37,7 +37,8 @@ pub use fake_ring::{
     trigger_for,
 };
 pub use fds::{
-    FIRST_SIMULATED_FD, FdKind, is_open, is_simulated, mint, open_fds, simulated_socket,
+    FIRST_SIMULATED_FD, FdKind, is_open, is_simulated, mint, occupied_slots, open_fds,
+    simulated_socket,
 };
 pub use files::FileMeta;
 pub use journal::{Answer, Entry, Event};

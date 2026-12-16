@@ -17,13 +17,13 @@ use crate::io_driver::{BufRingProvider, UserData};
 
 use super::actor::{Actor, ActorCx, Effect, ReadReply, WriteReply};
 use super::clock::{self, Nanos};
-use super::fds::{self, FdKind};
+use super::fds::{self, FdKind, FileIndex};
 use super::files::Files;
 use super::journal::{Answer, Entry as Logged, Event, Journal};
 use super::scenario::{Batch, Delay, Entry, Flow, Scenario, Scripted, SplitMix64, Step, Trigger};
 use super::sqe::{
     IORING_ACCEPT_MULTISHOT, IORING_CQE_BUFFER_SHIFT, IORING_CQE_F_BUF_MORE, IORING_CQE_F_BUFFER,
-    IORING_CQE_F_MORE, IORING_RECV_MULTISHOT, Sqe,
+    IORING_CQE_F_MORE, IORING_RECV_MULTISHOT, IOSQE_FIXED_FILE, Sqe,
 };
 use super::timeline::{Item, Outcome, Pending, Source, Timeline};
 use super::virtual_clock::VirtualClock;
@@ -118,7 +118,10 @@ fn control(sqe: &Sqe) -> Option<i32> {
     };
     let result = match sqe.opcode {
         // `fd` is the domain; the type and protocol are not modelled.
-        OP_SOCKET => fds::socket(sqe.fd),
+        OP_SOCKET => match file_index(sqe) {
+            Some(index) => fds::install(index, FdKind::Socket),
+            None => fds::socket(sqe.fd),
+        },
         OP_BIND => {
             // SAFETY: a `BIND` names the address in `addr`, kept alive by the
             // submitting future until its op completes.
@@ -191,6 +194,29 @@ fn socket_command(sqe: &Sqe) -> std::io::Result<i32> {
         }
         other => panic!("socket command {other}, which the simulator does not model"),
     }
+}
+
+/// Where an op that creates a file asks for it to go, if into the file table.
+/// Only these opcodes carry `file_index`; others use the same bytes for
+/// something else.
+fn file_index(sqe: &Sqe) -> Option<FileIndex> {
+    match sqe.opcode {
+        OP_SOCKET | OP_ACCEPT | OP_OPENAT | OP_CLOSE => FileIndex::decode(sqe.splice_fd_in as u32),
+        _ => None,
+    }
+}
+
+/// The kernel refuses close-on-exec on a file going into a slot, which has no
+/// descriptor to close: `EINVAL` when the op is prepared.
+fn cloexec_into_slot(sqe: &Sqe) -> bool {
+    file_index(sqe).is_some()
+        && match sqe.opcode {
+            // The type and its `SOCK_*` flags sit in `off`.
+            OP_SOCKET => sqe.off as i32 & libc::SOCK_CLOEXEC != 0,
+            OP_ACCEPT => sqe.op_flags as i32 & libc::SOCK_CLOEXEC != 0,
+            OP_OPENAT => sqe.op_flags as i32 & libc::O_CLOEXEC != 0,
+            _ => false,
+        }
 }
 
 /// Copy `len` bytes of a caller's sockaddr into a whole `sockaddr_storage`.
@@ -863,6 +889,22 @@ fn complete_outcome(
     files: &mut Files,
     now: SystemTime,
 ) -> (Completion, Option<Flow>, bool) {
+    // Into the file table: the result is the slot, or 0 for a named one.
+    if let Some(index) = file_index(&sqe) {
+        let kind = match outcome {
+            Outcome::NewFd(kind) => Some(kind),
+            Outcome::Open(_) => Some(FdKind::File),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            let completion = Completion {
+                user_data: sqe.user_data,
+                result: fds::install(index, kind),
+                flags: 0,
+            };
+            return (completion, None, false);
+        }
+    }
     let completion = match outcome {
         Outcome::Result { result, flags } => Completion {
             user_data: sqe.user_data,
@@ -1650,6 +1692,8 @@ pub struct FakeRingBuilder {
     journal: bool,
     /// Signals declared besides `SIGTERM` and `SIGINT`.
     signals: Vec<Signal>,
+    /// Slots in the ring's registered file table.
+    fixed_files: u32,
 }
 
 impl FakeRingBuilder {
@@ -1700,12 +1744,20 @@ impl FakeRingBuilder {
         self
     }
 
+    /// A registered file table of `slots` empty slots, as
+    /// [`RingOptions::fixed_files`](crate::io_driver::RingOptions::fixed_files)
+    /// reserves on a real ring. None by default.
+    pub fn fixed_files(mut self, slots: u32) -> Self {
+        self.fixed_files = slots;
+        self
+    }
+
     /// Give the ring to the runtime, keep the handle.
     ///
     /// Restarts the simulated fd numbering; panics if a descriptor from an
     /// earlier run on this thread is still open.
     pub fn build(self) -> (FakeRing, FakeRingHandle) {
-        fds::reset();
+        fds::reset(self.fixed_files);
         let pace = if self.virtual_time {
             Pace::Virtual(Rc::new(VirtualClock::new()))
         } else {
@@ -1818,6 +1870,34 @@ impl FakeRing {
                     fd: sqe.fd,
                     multishot: is_multishot(&sqe),
                 });
+            }
+            assert!(
+                sqe.flags & IOSQE_FIXED_FILE == 0,
+                "user_data {:#x} (opcode {}) names slot {} of the file table: \
+                 the simulator does not model ops on a slot yet",
+                sqe.user_data,
+                sqe.opcode,
+                sqe.fd,
+            );
+            // Refused when the kernel prepares the op, before it runs at all.
+            if cloexec_into_slot(&sqe) {
+                state.cq.push_back(Completion {
+                    user_data: sqe.user_data,
+                    result: -libc::EINVAL,
+                    flags: 0,
+                });
+                continue;
+            }
+            // A slot's close runs inline too, and touches no descriptor.
+            if sqe.opcode == OP_CLOSE
+                && let Some(FileIndex::Slot(slot)) = file_index(&sqe)
+            {
+                state.cq.push_back(Completion {
+                    user_data: sqe.user_data,
+                    result: fds::close_slot(slot),
+                    flags: 0,
+                });
+                continue;
             }
             // The kernel runs a close inline at submit and posts its CQE there.
             if sqe.opcode == OP_CLOSE {
@@ -2037,9 +2117,13 @@ impl FakeRing {
                         .chain(also.into_iter().map(|s| s.outcome))
                         .collect();
 
+                    // A file put in a slot is no descriptor: nothing to report
+                    // as minted, no peer to attach to it.
+                    let into_slot = file_index(&sqe).is_some();
                     let mut ended = false;
                     while let Some(outcome) = batch.pop_front() {
-                        let minted = matches!(outcome, Outcome::NewFd(_) | Outcome::Open(_));
+                        let minted =
+                            !into_slot && matches!(outcome, Outcome::NewFd(_) | Outcome::Open(_));
                         let st = &mut *state;
                         let (mut completion, unread, ends) = complete_outcome(
                             sqe,
@@ -2054,7 +2138,7 @@ impl FakeRing {
                         if minted && completion.result >= 0 {
                             state.opened.push(completion.result);
                         }
-                        if sqe.opcode == OP_ACCEPT && completion.result >= 0 {
+                        if sqe.opcode == OP_ACCEPT && !into_slot && completion.result >= 0 {
                             open_actor(&mut state, completion.result, fired_at);
                         }
                         // `F_MORE` is per completion: the last of a batch that

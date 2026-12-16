@@ -51,6 +51,10 @@ pub struct Sqe {
 /// [`Sqe::buf_group`]. Bit 5, per the kernel's `IOSQE_BUFFER_SELECT_BIT`.
 pub const IOSQE_BUFFER_SELECT: u8 = 1 << 5;
 
+/// `IOSQE_FIXED_FILE` — [`Sqe::fd`] is a slot of the ring's registered file
+/// table, not a descriptor. Bit 0, per the kernel's `IOSQE_FIXED_FILE_BIT`.
+pub const IOSQE_FIXED_FILE: u8 = 1;
+
 /// `IORING_CQE_F_BUFFER` — the completion names the provided buffer its data
 /// landed in, in the top bits of `flags`.
 pub const IORING_CQE_F_BUFFER: u32 = 1;
