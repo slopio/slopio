@@ -16,7 +16,9 @@ const LOCALHOST_V6: Ipv6Addr = Ipv6Addr::LOCALHOST;
 #[test]
 fn a_v6_peer_is_seen_and_answered_with_its_own_address() {
     main_thread(async {
-        let rt = UdpSocket::bind_addr(SocketAddr::from((LOCALHOST_V6, 19401))).unwrap();
+        let rt = UdpSocket::bind_addr(SocketAddr::from((LOCALHOST_V6, 19401)))
+            .await
+            .unwrap();
         let peer = StdUdpSocket::bind((LOCALHOST_V6, 0)).unwrap();
         peer.send_to(b"ping", (LOCALHOST_V6, 19401)).unwrap();
 
@@ -37,7 +39,7 @@ fn a_v6_peer_is_seen_and_answered_with_its_own_address() {
 #[test]
 fn a_v4_peer_on_a_dual_stack_socket_is_seen_as_v4_mapped() {
     main_thread(async {
-        let rt = UdpSocket::bind_v6(19402).unwrap();
+        let rt = UdpSocket::bind_v6(19402).await.unwrap();
         let peer = StdUdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         peer.send_to(b"hi", (Ipv4Addr::LOCALHOST, 19402)).unwrap();
 
@@ -53,7 +55,7 @@ fn a_v4_peer_on_a_dual_stack_socket_is_seen_as_v4_mapped() {
 #[test]
 fn a_datagram_larger_than_the_buffer_is_flagged_truncated() {
     main_thread(async {
-        let rt = UdpSocket::bind(19403).unwrap();
+        let rt = UdpSocket::bind(19403).await.unwrap();
         let peer = StdUdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         peer.send_to(b"0123456789", (Ipv4Addr::LOCALHOST, 19403))
             .unwrap();
@@ -70,7 +72,9 @@ fn a_datagram_larger_than_the_buffer_is_flagged_truncated() {
 #[test]
 fn a_multishot_stream_reports_v6_peers() {
     main_thread_with::<Small, _>(async {
-        let rt = UdpSocket::bind_addr(SocketAddr::from((LOCALHOST_V6, 19404))).unwrap();
+        let rt = UdpSocket::bind_addr(SocketAddr::from((LOCALHOST_V6, 19404)))
+            .await
+            .unwrap();
         let peer = StdUdpSocket::bind((LOCALHOST_V6, 0)).unwrap();
         peer.send_to(b"multi", (LOCALHOST_V6, 19404)).unwrap();
 
@@ -85,7 +89,7 @@ fn a_multishot_stream_reports_v6_peers() {
 #[test]
 fn an_empty_ring_is_reported_and_the_stream_resumes_once_buffers_return() {
     main_thread_with::<(Small, Tiny), _>(async {
-        let rt = UdpSocket::bind(19405).unwrap();
+        let rt = UdpSocket::bind(19405).await.unwrap();
         let peer = StdUdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         for i in 0..4u8 {
             peer.send_to(&[i], (Ipv4Addr::LOCALHOST, 19405)).unwrap();
@@ -120,7 +124,9 @@ fn an_empty_ring_is_reported_and_the_stream_resumes_once_buffers_return() {
 #[test]
 fn a_split_socket_streams_on_its_recv_half_while_another_task_sends() {
     main_thread_with::<Small, _>(async {
-        let rt = UdpSocket::bind_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, 19406))).unwrap();
+        let rt = UdpSocket::bind_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, 19406)))
+            .await
+            .unwrap();
         let peer = StdUdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let peer_addr = peer.local_addr().unwrap();
         let (recv, send) = rt.into_split();
@@ -153,8 +159,8 @@ fn a_split_socket_streams_on_its_recv_half_while_another_task_sends() {
 fn halves_reunite_only_with_their_own_socket() {
     main_thread(async {
         let any = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
-        let a = UdpSocket::bind_addr(any).unwrap();
-        let b = UdpSocket::bind_addr(any).unwrap();
+        let a = UdpSocket::bind_addr(any).await.unwrap();
+        let b = UdpSocket::bind_addr(any).await.unwrap();
         let (a_fd, b_fd) = (a.fd(), b.fd());
         let (a_recv, a_send) = a.into_split();
         let (b_recv, b_send) = b.into_split();
@@ -171,7 +177,7 @@ fn halves_reunite_only_with_their_own_socket() {
 #[test]
 fn a_stopped_stream_yields_the_datagrams_it_had_received() {
     main_thread_with::<Small, _>(async {
-        let rt = UdpSocket::bind(19407).unwrap();
+        let rt = UdpSocket::bind(19407).await.unwrap();
         let peer = StdUdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         for i in 0..3u8 {
             peer.send_to(&[i], (Ipv4Addr::LOCALHOST, 19407)).unwrap();
@@ -204,7 +210,7 @@ fn a_stopped_stream_yields_the_datagrams_it_had_received() {
 #[test]
 fn a_stream_stopped_before_its_first_poll_receives_nothing() {
     main_thread_with::<Small, _>(async {
-        let rt = UdpSocket::bind(19408).unwrap();
+        let rt = UdpSocket::bind(19408).await.unwrap();
         let peer = StdUdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         peer.send_to(b"kept", (Ipv4Addr::LOCALHOST, 19408)).unwrap();
 
@@ -224,7 +230,7 @@ fn a_stream_stopped_before_its_first_poll_receives_nothing() {
 #[test]
 fn a_stream_stopped_on_a_dry_ring_leaves_the_rest_in_the_socket() {
     main_thread_with::<(Small, Tiny), _>(async {
-        let rt = UdpSocket::bind(19409).unwrap();
+        let rt = UdpSocket::bind(19409).await.unwrap();
         let peer = StdUdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         for i in 0..4u8 {
             peer.send_to(&[i], (Ipv4Addr::LOCALHOST, 19409)).unwrap();

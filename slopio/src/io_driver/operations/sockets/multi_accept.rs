@@ -1,20 +1,20 @@
 use std::{
     cell::Cell,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
-    os::fd::{IntoRawFd, RawFd},
     pin::Pin,
     task::{Context, Poll},
 };
 
 use crate::streams::Stream;
 use io_uring::{opcode, types::Fd};
-use socket2::{Domain, Protocol, Socket as S, Type};
 
 use crate::io_driver::{
     DEFAULT_QUEUE_SIZE, IO_DRIVER, MultiOpQueue, MultiPollResult, MultishotCompletionEvent,
     UserData,
-    operations::{Continuation, IoOP, MultishotToken, sockets::SocketWrapper},
-    sys,
+    operations::{
+        Continuation, IoOP, MultishotToken,
+        sockets::{SocketWrapper, control},
+    },
 };
 
 pub struct MultiAccept<const QUEUE_SIZE: usize = DEFAULT_QUEUE_SIZE> {
@@ -79,16 +79,32 @@ pub fn steering_stats() -> SteeringStats {
     STEERING.get()
 }
 
-fn count_steered(fd: RawFd) {
-    let Some(cpu) = crate::runtime::thread_options().and_then(|o| o.incoming_cpu()) else {
+/// Counts the connection as accepted now, and as received on this thread's CPU
+/// once a ring getsockopt of `SO_INCOMING_CPU` answers — set when the
+/// handshake's last packet created the socket, to the CPU that received it.
+/// The socket goes to the caller meanwhile.
+fn count_steered(socket: &SocketWrapper) {
+    if steering_cpu().is_none() {
         return;
-    };
-    // Set when the handshake's last packet created the socket: the CPU that received it.
-    let on_cpu = sys::incoming_cpu(fd).is_ok_and(|got| got == cpu);
+    }
     let mut stats = STEERING.get();
     stats.accepted += 1;
-    stats.on_cpu += u64::from(on_cpu);
     STEERING.set(stats);
+    control::incoming_cpu_detached(socket, |got| {
+        // `try_with`: the answer can land while the thread tears down.
+        let on_cpu = steering_cpu().is_some_and(|cpu| usize::try_from(got) == Ok(cpu));
+        if on_cpu {
+            let _ = STEERING.try_with(|s| {
+                let mut stats = s.get();
+                stats.on_cpu += 1;
+                s.set(stats);
+            });
+        }
+    });
+}
+
+fn steering_cpu() -> Option<usize> {
+    crate::runtime::thread_options().and_then(|o| o.incoming_cpu())
 }
 
 impl TryFrom<MultishotCompletionEvent> for SocketWrapper {
@@ -98,9 +114,9 @@ impl TryFrom<MultishotCompletionEvent> for SocketWrapper {
         if value.result < 0 {
             Err(AcceptError::from_result(value.result))
         } else {
-            count_steered(value.result);
+            // `TCP_NODELAY` is inherited from the listener.
             let socket = SocketWrapper::from_fd(value.result);
-            let _ = socket.set_nodelay(true);
+            count_steered(&socket);
             Ok(socket)
         }
     }
@@ -108,66 +124,58 @@ impl TryFrom<MultishotCompletionEvent> for SocketWrapper {
 
 impl MultiAccept<DEFAULT_QUEUE_SIZE> {
     /// Listen on `0.0.0.0:port`.
-    pub fn new(port: u16) -> std::io::Result<Self> {
-        Self::with_queue_size(port)
+    pub async fn new(port: u16) -> std::io::Result<Self> {
+        Self::with_queue_size(port).await
     }
 
     /// Listen on `addr`. A v6 address serves v6 only: bind a second listener
     /// for v4, or use [`MultiAccept::bind_dual_stack`].
-    pub fn bind(addr: SocketAddr) -> std::io::Result<Self> {
-        Self::bind_with_queue_size(addr)
+    pub async fn bind(addr: SocketAddr) -> std::io::Result<Self> {
+        Self::bind_with_queue_size(addr).await
     }
 
     /// Listen on `[::]:port` for both families; v4 peers report a v4-mapped
     /// address such as `::ffff:127.0.0.1`.
-    pub fn bind_dual_stack(port: u16) -> std::io::Result<Self> {
-        Self::bind_dual_stack_with_queue_size(port)
+    pub async fn bind_dual_stack(port: u16) -> std::io::Result<Self> {
+        Self::bind_dual_stack_with_queue_size(port).await
     }
 }
 
 impl<const QUEUE_SIZE: usize> MultiAccept<QUEUE_SIZE> {
-    pub fn with_queue_size(port: u16) -> std::io::Result<Self> {
-        Self::bind_inner(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)), true)
+    pub async fn with_queue_size(port: u16) -> std::io::Result<Self> {
+        Self::bind_inner(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)), true).await
     }
 
-    pub fn bind_with_queue_size(addr: SocketAddr) -> std::io::Result<Self> {
-        Self::bind_inner(addr, true)
+    pub async fn bind_with_queue_size(addr: SocketAddr) -> std::io::Result<Self> {
+        Self::bind_inner(addr, true).await
     }
 
-    pub fn bind_dual_stack_with_queue_size(port: u16) -> std::io::Result<Self> {
-        Self::bind_inner(SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)), false)
+    pub async fn bind_dual_stack_with_queue_size(port: u16) -> std::io::Result<Self> {
+        Self::bind_inner(SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)), false).await
     }
 
-    fn bind_inner(addr: SocketAddr, only_v6: bool) -> std::io::Result<Self> {
-        let fd = match sys::simulated_bound_socket(addr) {
-            Some(fd) => fd,
-            None => {
-                let domain = match addr {
-                    SocketAddr::V4(_) => Domain::IPV4,
-                    SocketAddr::V6(_) => Domain::IPV6,
-                };
-                let socket = S::new(domain, Type::STREAM, Some(Protocol::TCP))?;
-                // Set before bind, or the kernel keeps its `bindv6only` default.
-                if addr.is_ipv6() {
-                    socket.set_only_v6(only_v6)?;
-                }
-                // Rebind over TIME_WAIT even when the previous owner ran under another UID.
-                socket.set_reuse_address(true)?;
-                socket.set_reuse_port(true)?;
-                // Before listen, when the socket joins its reuseport group.
-                if let Some(cpu) = crate::runtime::thread_options().and_then(|o| o.incoming_cpu()) {
-                    socket.set_cpu_affinity(cpu)?;
-                }
-                socket.set_nonblocking(true)?;
-                socket.bind(&addr.into())?;
-                socket.listen(1024)?;
-                socket.into_raw_fd()
-            }
-        };
+    /// Socket, options, bind and listen, each through the ring.
+    async fn bind_inner(addr: SocketAddr, only_v6: bool) -> std::io::Result<Self> {
+        let socket = control::tcp_socket(&addr, false).await?;
+        // Set before bind, or the kernel keeps its `bindv6only` default.
+        if addr.is_ipv6() {
+            socket.set_only_v6(only_v6).await?;
+        }
+        // Rebind over TIME_WAIT even when the previous owner ran under another UID.
+        socket.set_reuseaddr(true).await?;
+        socket.set_reuseport(true).await?;
+        // Before listen, when the socket joins its reuseport group.
+        if let Some(cpu) = steering_cpu() {
+            socket.set_incoming_cpu(cpu).await?;
+        }
+        // Accepted sockets inherit it: none of them needs its own setsockopt.
+        socket.set_nodelay(true).await?;
+        control::bind(&socket, &addr).await?;
+        control::listen(&socket, 1024).await?;
 
         Ok(Self {
             id: None,
-            socket: SocketWrapper::from_fd(fd),
+            socket,
             sockets: MultiOpQueue::new(QUEUE_SIZE),
             cancel_sent: false,
             ended: false,
@@ -186,12 +194,12 @@ impl<const QUEUE_SIZE: usize> MultiAccept<QUEUE_SIZE> {
     }
 
     /// The bound address, including the kernel-chosen port when bound to 0.
-    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+    pub fn local_addr(&self) -> control::SocketCtl<SocketAddr> {
         self.socket.local_addr()
     }
 
-    pub fn set_backlog(&self, backlog: i32) -> std::io::Result<()> {
-        sys::listen(self.socket.fd(), backlog)
+    pub fn set_backlog(&self, backlog: i32) -> control::SocketCtl<()> {
+        control::listen(&self.socket, backlog)
     }
 }
 
@@ -209,7 +217,7 @@ impl<const QUEUE_SIZE: usize> MultiAccept<QUEUE_SIZE> {
     fn close_pending_fds(&mut self) {
         while let Some(event) = self.sockets.pop() {
             if event.result >= 0 {
-                sys::close(event.result);
+                crate::io_driver::close_owned_fd(event.result);
             }
         }
     }

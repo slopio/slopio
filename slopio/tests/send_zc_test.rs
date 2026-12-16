@@ -14,7 +14,7 @@ use std::time::Duration;
 fn test_socket_send_zc_data() {
     let handle = std::thread::spawn(|| {
         main_thread(async {
-            let mut ma = MultiAccept::new(8101).unwrap();
+            let mut ma = MultiAccept::new(8101).await.unwrap();
 
             if let Some(Ok(socket)) = ma.next().await {
                 let data = b"Response from server".to_vec();
@@ -49,7 +49,7 @@ fn test_send_all_zc_large() {
 
     let server = std::thread::spawn(|| {
         main_thread(async {
-            let mut ma = MultiAccept::new(8102).unwrap();
+            let mut ma = MultiAccept::new(8102).await.unwrap();
             let socket = ma.next().await.unwrap().unwrap();
             // Byte i is `(i % 251) as u8` — a long non-repeating-mod pattern so
             // any reordering or truncation in the loop shows up downstream.
@@ -88,7 +88,7 @@ fn test_send_all_zc_large() {
 fn test_zc_echo_server() {
     let handle = std::thread::spawn(|| {
         main_thread(async {
-            let mut ma = MultiAccept::new(8103).unwrap();
+            let mut ma = MultiAccept::new(8103).await.unwrap();
 
             if let Some(Ok(socket)) = ma.next().await {
                 let buffer = Vec::<u8>::with_capacity(128);
@@ -123,7 +123,7 @@ fn test_zc_echo_server() {
 fn test_zc_send_drop_cancel_safe() {
     let server = std::thread::spawn(|| {
         main_thread(async {
-            let mut ma = MultiAccept::new(8104).unwrap();
+            let mut ma = MultiAccept::new(8104).await.unwrap();
 
             // First connection: start a large zero-copy send and drop it
             // immediately without awaiting to completion.

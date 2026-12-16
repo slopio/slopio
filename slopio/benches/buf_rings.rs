@@ -180,7 +180,7 @@ async fn drain<S: BufRingSpec>(socket: SocketWrapper, hold: usize, counters: Rc<
 fn serve<S: BufRingSpec>(port: u16, w: Workload, ready: std::sync::mpsc::Sender<()>) -> Stats {
     main_thread_with::<S, _>(async move {
         let counters = Rc::new(Counters::default());
-        let mut accept = MultiAccept::new(port).unwrap();
+        let mut accept = MultiAccept::new(port).await.unwrap();
         ready.send(()).unwrap();
         let (cpu, wall) = (thread_cpu(), Instant::now());
         let mut tasks = Vec::with_capacity(w.conns());

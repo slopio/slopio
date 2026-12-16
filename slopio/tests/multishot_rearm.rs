@@ -234,7 +234,7 @@ fn an_accept_reports_emfile_and_re_arms_then_ends_on_a_fatal_error() {
 
     let seen = RuntimeInner::simulated(fake).block_on::<(), _>(
         async move {
-            let mut accept = MultiAccept::new(8080).unwrap();
+            let mut accept = MultiAccept::new(8080).await.unwrap();
             let fd = accept.socket().fd();
             handle.on_multishot_accept(
                 fd,

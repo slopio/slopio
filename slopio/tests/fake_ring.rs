@@ -941,14 +941,26 @@ fn openat_mints_a_file_descriptor() {
     assert!(fd >= FIRST_SIMULATED_FD, "open returned {fd}");
     assert_eq!(handle.opened_fds(), vec![fd]);
     assert!(is_open(fd));
+}
 
-    // A file, so the socket calls the runtime makes on it are refused.
-    // SAFETY: the fake ring's open minted this fd and nothing else owns it.
-    let not_a_socket = unsafe { SocketWrapper::from_raw_fd(fd) };
-    let err = not_a_socket
-        .set_nodelay(true)
-        .expect_err("a file takes no TCP option");
-    assert_eq!(err.raw_os_error(), Some(libc::ENOTSOCK));
+/// Run `future` on a runtime over a fresh simulated ring: the socket requests
+/// are ring ops, so they need a driver to go through.
+fn on_runtime<F: std::future::Future>(future: F) -> F::Output {
+    let (fake, _handle) = FakeRing::builder().virtual_time().build();
+    slopio::runtime::RuntimeInner::simulated(fake).block_on::<(), _>(future, |run| run())
+}
+
+#[test]
+fn a_file_takes_no_socket_option() {
+    on_runtime(async {
+        // SAFETY: freshly minted, and nothing else owns it.
+        let not_a_socket = unsafe { SocketWrapper::from_raw_fd(mint(FdKind::File)) };
+        let err = not_a_socket
+            .set_nodelay(true)
+            .await
+            .expect_err("a file takes no TCP option");
+        assert_eq!(err.raw_os_error(), Some(libc::ENOTSOCK));
+    });
 }
 
 #[test]
@@ -1003,16 +1015,8 @@ fn accept_mints_a_socket_the_runtime_can_actually_use() {
     );
     assert_eq!(handle.opened_fds(), vec![fd]);
 
-    // The syscalls the runtime makes outside the ring, answered by the simulator.
     // SAFETY: the fake ring's accept opened this fd and nothing else owns it.
     let socket = unsafe { SocketWrapper::from_raw_fd(fd) };
-    socket.set_nodelay(true).expect("TCP_NODELAY");
-    socket.set_quickack(true).expect("TCP_QUICKACK");
-    socket.set_reuseaddr(true).expect("SO_REUSEADDR");
-    socket.local_addr().expect("getsockname");
-    let err = socket.peer_addr().expect_err("unconnected");
-    assert_eq!(err.raw_os_error(), Some(libc::ENOTCONN));
-
     // Dropped outside any runtime, so it closes on the spot.
     drop(socket);
     assert!(!is_open(fd), "the wrapper's drop closed it");
@@ -1020,17 +1024,41 @@ fn accept_mints_a_socket_the_runtime_can_actually_use() {
 
 #[test]
 fn simulated_socket_takes_every_option_the_runtime_sets() {
-    let socket = simulated_socket();
+    on_runtime(async {
+        let socket = simulated_socket();
+        socket.set_nodelay(true).await.expect("TCP_NODELAY");
+        socket.set_keepalive(true).await.expect("SO_KEEPALIVE");
+        socket.set_reuseaddr(true).await.expect("SO_REUSEADDR");
+        socket.set_reuseport(true).await.expect("SO_REUSEPORT");
+        socket.set_recv_buffer_size(8192).await.expect("SO_RCVBUF");
+        socket.set_send_buffer_size(8192).await.expect("SO_SNDBUF");
+        socket.set_defer_accept(1).await.expect("TCP_DEFER_ACCEPT");
+        socket.set_quickack(true).await.expect("TCP_QUICKACK");
+        socket
+            .set_linger(Some(Duration::from_secs(1)))
+            .await
+            .expect("SO_LINGER");
+        socket.shutdown_write().await.expect("SHUT_WR");
+        socket.local_addr().await.expect("getsockname");
+        let err = socket.peer_addr().await.expect_err("unconnected");
+        assert_eq!(err.raw_os_error(), Some(libc::ENOTCONN));
+    });
+}
 
-    socket.set_nodelay(true).expect("TCP_NODELAY");
-    socket.set_keepalive(true).expect("SO_KEEPALIVE");
-    socket.set_reuseaddr(true).expect("SO_REUSEADDR");
-    socket.set_reuseport(true).expect("SO_REUSEPORT");
-    socket.set_recv_buffer_size(8192).expect("SO_RCVBUF");
-    socket.set_send_buffer_size(8192).expect("SO_SNDBUF");
-    socket.set_defer_accept(1).expect("TCP_DEFER_ACCEPT");
-    socket.set_quickack(true).expect("TCP_QUICKACK");
-    socket.local_addr().expect("getsockname");
+#[test]
+fn a_listener_binds_through_the_ring_and_reports_its_port() {
+    on_runtime(async {
+        let listener = slopio::net::MultiAccept::bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().await.expect("getsockname");
+        assert_eq!(addr.ip(), std::net::Ipv4Addr::LOCALHOST);
+        assert_ne!(addr.port(), 0, "port 0 draws an ephemeral port");
+        listener.set_backlog(16).await.expect("listen");
+
+        let udp = slopio::net::UdpSocket::bind_v6(0).await.expect("bind");
+        assert!(udp.local_addr().await.expect("getsockname").is_ipv6());
+    });
 }
 
 #[test]

@@ -8,15 +8,10 @@ pub use recv::{UdpPacket, UdpRecvFrom};
 pub use send::UdpSendTo;
 pub use split::{UdpRecvHalf, UdpReuniteError, UdpSendHalf, UdpSocketOwner};
 
-use std::{
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
-    os::fd::IntoRawFd,
-};
-
-use socket2::{Domain, Protocol, Socket as S, Type};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use crate::io_driver::ParkedFd;
-use crate::io_driver::operations::sockets::SocketWrapper;
+use crate::io_driver::operations::sockets::{SocketWrapper, control};
 use crate::io_driver::operations::{IoBuf, IoBufMut};
 
 #[derive(Debug)]
@@ -25,37 +20,30 @@ pub struct UdpSocket {
 }
 
 impl UdpSocket {
-    pub fn bind(port: u16) -> std::io::Result<Self> {
-        Self::bind_addr(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)))
+    pub async fn bind(port: u16) -> std::io::Result<Self> {
+        Self::bind_addr(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))).await
     }
 
-    pub fn bind_v6(port: u16) -> std::io::Result<Self> {
-        Self::bind_addr(SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)))
+    pub async fn bind_v6(port: u16) -> std::io::Result<Self> {
+        Self::bind_addr(SocketAddr::from((Ipv6Addr::UNSPECIFIED, port))).await
     }
 
-    pub fn bind_addr(addr: SocketAddr) -> std::io::Result<Self> {
-        let fd = match crate::io_driver::sys::simulated_bound_socket(addr) {
-            Some(fd) => fd,
-            None => {
-                let domain = match addr {
-                    SocketAddr::V4(_) => Domain::IPV4,
-                    SocketAddr::V6(_) => Domain::IPV6,
-                };
-                let socket = S::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
-                socket.set_reuse_port(true)?;
-                // Before bind, when the socket joins its reuseport group.
-                if let Some(cpu) = crate::runtime::thread_options().and_then(|o| o.incoming_cpu()) {
-                    socket.set_cpu_affinity(cpu)?;
-                }
-                socket.set_nonblocking(true)?;
-                socket.bind(&addr.into())?;
-                socket.into_raw_fd()
-            }
-        };
+    /// Socket, options and bind, each through the ring.
+    pub async fn bind_addr(addr: SocketAddr) -> std::io::Result<Self> {
+        let ty = libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC;
+        let socket = control::new_socket(control::family(&addr), ty, libc::IPPROTO_UDP).await?;
+        socket.set_reuseport(true).await?;
+        // Before bind, when the socket joins its reuseport group.
+        if let Some(cpu) = crate::runtime::thread_options().and_then(|o| o.incoming_cpu()) {
+            socket.set_incoming_cpu(cpu).await?;
+        }
+        control::bind(&socket, &addr).await?;
+        Ok(Self { socket })
+    }
 
-        Ok(Self {
-            socket: SocketWrapper::from_fd(fd),
-        })
+    /// The bound address, including the kernel-chosen port when bound to 0.
+    pub fn local_addr(&self) -> control::SocketCtl<SocketAddr> {
+        self.socket.local_addr()
     }
 
     pub fn fd(&self) -> i32 {

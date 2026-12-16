@@ -95,7 +95,7 @@ match aligned {
 
 A group differs from `per_core` in two ways. Its threads find each other in `ctx.group`, while `ctx.workers` stays empty. And it is not cut down to a cgroup CPU quota: compare the number of CPUs with `std::thread::available_parallelism()` before declaring it.
 
-While it runs, each steering thread counts the connections it accepts, and how many of them the kernel received on the thread's own CPU. `slopio::net::steering_stats()` returns the thread's two counts; export them the way the application exports its other metrics. A share well below one means the alignment does not hold, or no longer holds.
+While it runs, each steering thread counts the connections it accepts, and how many of them the kernel received on the thread's own CPU. `slopio::net::steering_stats()` returns the thread's two counts. A connection counts as accepted at once; whether it arrived on the thread's CPU is read by a getsockopt submitted with the accept's completion, so that count lands one ring round trip later. Export them the way the application exports its other metrics. A share well below one means the alignment does not hold, or no longer holds.
 
 ## Options
 

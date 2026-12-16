@@ -22,7 +22,7 @@ fn test_op_outlives_wrapper() {
 
     let server = std::thread::spawn(move || {
         main_thread_with::<Small, _>(async {
-            let mut multiaccept = MultiAccept::new(9104).unwrap();
+            let mut multiaccept = MultiAccept::new(9104).await.unwrap();
             cv1.notify();
             let socket = multiaccept.next().await.unwrap().unwrap();
 
@@ -57,7 +57,7 @@ fn test_last_handle_dropped_mid_op() {
 
     let server = std::thread::spawn(move || {
         main_thread_with::<Small, _>(async {
-            let mut multiaccept = MultiAccept::new(9105).unwrap();
+            let mut multiaccept = MultiAccept::new(9105).await.unwrap();
             cv1.notify();
             let socket = multiaccept.next().await.unwrap().unwrap();
             let recv = socket_recv(&socket, vec![0u8; 32]);

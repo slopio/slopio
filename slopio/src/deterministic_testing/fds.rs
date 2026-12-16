@@ -1,10 +1,11 @@
 //! Descriptors the simulator hands out — invented, never the kernel's.
 //!
 //! Numbered from [`FIRST_SIMULATED_FD`], far above anything the kernel hands
-//! out, so the runtime's out-of-ring syscalls (`setsockopt`, `getsockname`,
-//! `shutdown`, `close`, …) can tell one apart by its number alone and answer it
-//! from the table here. Nothing about them reaches the kernel, which is what
-//! lets the simulated suites run under Miri.
+//! out, so a close made without a ring can tell one apart by its number alone.
+//! The ring's socket requests (`SOCKET`, `BIND`, `LISTEN`, `SHUTDOWN`, the
+//! `URING_CMD` options and names) are answered from the table here. Nothing
+//! about them reaches the kernel, which is what lets the simulated suites run
+//! under Miri.
 //!
 //! The table is per thread: a simulated runtime runs on the thread that built
 //! it. Building a ring restarts the numbering, so two runs of one scenario on
@@ -30,8 +31,9 @@ const FIRST_EPHEMERAL_PORT: u16 = 49152;
 pub enum FdKind {
     /// A file, for `OPENAT`. Socket calls on it fail with `ENOTSOCK`.
     File,
-    /// A TCP socket, for `ACCEPT`. Unconnected: `peer_addr` reports `ENOTCONN`,
-    /// and no IO reaches it — sends and receives go through the timeline.
+    /// A socket, for `ACCEPT` and `SOCKET`. Unconnected: `peer_addr` reports
+    /// `ENOTCONN`, and no IO reaches it — sends and receives go through the
+    /// timeline.
     Socket,
 }
 
@@ -109,26 +111,27 @@ pub fn simulated_socket() -> SocketWrapper {
     SocketWrapper::from_fd(mint(FdKind::Socket))
 }
 
-/// `socket(2)` for the family of `addr`.
-pub(crate) fn socket(addr: &SocketAddr) -> RawFd {
-    let local = match addr {
-        SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
-        SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
+/// `socket(2)` of `domain`, unbound.
+pub(crate) fn socket(domain: libc::c_int) -> RawFd {
+    let local = match domain {
+        libc::AF_INET6 => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
+        _ => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
     };
     mint_at(FdKind::Socket, local)
 }
 
-/// A socket already bound to `addr`; port 0 draws the next ephemeral port.
-pub(crate) fn bound_socket(mut addr: SocketAddr) -> RawFd {
-    if addr.port() == 0 {
-        let port = TABLE.with_borrow_mut(|t| {
+/// `bind(2)`: port 0 draws the next ephemeral port.
+pub(crate) fn bind(fd: RawFd, mut addr: SocketAddr) -> io::Result<()> {
+    check_socket(fd)?;
+    TABLE.with_borrow_mut(|t| {
+        if addr.port() == 0 {
             let port = t.next_port;
             t.next_port = port.checked_add(1).unwrap_or(FIRST_EPHEMERAL_PORT);
-            port
-        });
-        addr.set_port(port);
-    }
-    mint_at(FdKind::Socket, addr)
+            addr.set_port(port);
+        }
+        t.open.get_mut(&fd).expect("checked open").local = addr;
+    });
+    Ok(())
 }
 
 /// What `fd` is, if it is open.
@@ -144,7 +147,7 @@ pub(crate) fn close(fd: RawFd) -> io::Result<()> {
 }
 
 /// `EBADF` unless open, `ENOTSOCK` unless a socket — all a simulated
-/// `setsockopt`, `shutdown` or `listen` does.
+/// setsockopt, `SHUTDOWN` or `LISTEN` does.
 pub(crate) fn check_socket(fd: RawFd) -> io::Result<()> {
     local_addr(fd).map(drop)
 }

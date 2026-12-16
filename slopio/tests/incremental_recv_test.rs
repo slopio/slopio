@@ -92,7 +92,7 @@ fn two_streams<S: BufRingSpec>(port: u16) {
     let (listening, ready) = Cv::new();
     let server = std::thread::spawn(move || {
         main_thread_with::<S, _>(async move {
-            let mut accept = MultiAccept::new(port).unwrap();
+            let mut accept = MultiAccept::new(port).await.unwrap();
             listening.notify();
             let a = accept.next().await.unwrap().unwrap();
             let b = accept.next().await.unwrap().unwrap();

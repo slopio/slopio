@@ -404,9 +404,13 @@ impl Ring {
                 builder.setup_sqpoll_cpu(cpu);
             }
         }
-        let ring = builder
+        let mut ring = builder
             .build(4096)
             .unwrap_or_else(|e| panic!("io_uring setup failed for {options:?}: {e}"));
+        // No fallback: a missing op would otherwise fail on first use, mid-run.
+        if let Err(e) = operations::sockets::control::check_kernel(&mut ring) {
+            panic!("slopio needs a newer kernel: {e}");
+        }
         // Dynamic tracking: the kernel polls the queues of the sockets the
         // ring uses, learnt as it uses them.
         if let Some(busy_poll) = options.napi_busy_poll {
@@ -1491,6 +1495,26 @@ impl IODriver {
         };
     }
 
+    /// Submit an op nobody awaits: its CQE only releases `keepalive` and
+    /// `parked_fd`. Holding the fd ref until then is what orders it before the
+    /// close, which a later SQE could not: the kernel may run this one in its
+    /// worker threads (`SHUTDOWN` always goes there), after a close queued
+    /// behind it, and on an fd number reused by then.
+    pub(crate) fn push_detached_op(
+        &self,
+        entry: squeue::Entry,
+        keepalive: Option<Box<dyn std::any::Any>>,
+        parked_fd: ParkedFd,
+    ) {
+        let token = self.push_op(entry);
+        let slab = unsafe { &mut *self.slab.get() };
+        *slab.get_mut(&token).unwrap() = SingleOpState::Cancelled {
+            bgid: None,
+            keepalive: keepalive.map(CancelKeepalive),
+            parked_fd: Some(parked_fd),
+        };
+    }
+
     /// Cancel an op whose successful result is a new fd (`openat`): an fd
     /// that lands after the drop is closed instead of leaked.
     pub(crate) fn cancel_fd_producing_op(
@@ -1626,7 +1650,7 @@ impl IODriver {
             MultiOpState::Sent { last_cqe: true, .. } | MultiOpState::Paused { .. }
         ) {
             let old = slab.remove(&token);
-            Self::close_queued_fds(old);
+            self.close_queued_fds(old);
             return;
         }
 
@@ -1647,13 +1671,13 @@ impl IODriver {
             },
         );
         // Close any fds the kernel queued before we cancelled.
-        Self::close_queued_fds(old);
+        self.close_queued_fds(old);
         if !pause_cancel_in_flight {
             self.send_multiop_cancel_event(UserData::multi(token.raw()).into_bits());
         }
     }
 
-    fn close_queued_fds(state: MultiOpState) {
+    fn close_queued_fds(&self, state: MultiOpState) {
         let mut queue = match state {
             MultiOpState::Sent { queue, .. }
             | MultiOpState::TringToPause { queue, .. }
@@ -1662,7 +1686,7 @@ impl IODriver {
         };
         while let Some(event) = queue.pop() {
             if event.result >= 0 {
-                sys::close(event.result);
+                self.close_fd(event.result);
             }
         }
     }

@@ -534,7 +534,7 @@ fn an_actor_opens_when_the_accept_hands_its_descriptor_out() {
     let script = handle.clone();
     RuntimeInner::simulated(fake).block_on::<PeerRing, _>(
         async move {
-            let mut listener = MultiAccept::new(0).expect("bind");
+            let mut listener = MultiAccept::new(0).await.expect("bind");
             script.on_multishot_accept(
                 listener.socket().fd(),
                 [AcceptEvent::On(client).after(ms(7))],
@@ -875,7 +875,7 @@ fn two_peers(seed: u64) -> Fingerprint {
     let script = handle.clone();
     RuntimeInner::simulated(fake).block_on::<PeerRing, _>(
         async move {
-            let mut listener = MultiAccept::new(0).expect("bind");
+            let mut listener = MultiAccept::new(0).await.expect("bind");
             script.on_multishot_accept(
                 listener.socket().fd(),
                 [ping, talk].map(|fd| AcceptEvent::On(fd).after_between(ms(0), ms(5))),

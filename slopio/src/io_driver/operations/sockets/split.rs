@@ -68,10 +68,11 @@ impl OwnedWriteHalf {
         &self.socket
     }
 
-    /// Send FIN (`shutdown(SHUT_WR)`) and consume this half. The read half
-    /// keeps receiving and the fd stays open until it drops too.
+    /// Send FIN (`shutdown(SHUT_WR)`) and consume this half, without waiting:
+    /// the shutdown goes through the ring. The read half keeps receiving and
+    /// the fd stays open until it drops too.
     pub fn sync_shutdown(self) {
-        let _ = crate::io_driver::sys::shutdown(self.socket.fd(), libc::SHUT_WR);
+        super::control::shutdown_detached(self.socket, libc::SHUT_WR);
     }
 
     pub fn reunite(self, read: OwnedReadHalf) -> Result<SocketWrapper, ReuniteError> {

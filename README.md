@@ -17,7 +17,7 @@ The rules that follow from that:
 
 ## Status
 
-Experimental. The API changes between 0.x versions, and some subsystems are stubs. Read [requirements](docs/requirements.md) before trying it: a 6.1 kernel is the floor and containers need a seccomp profile that allows io_uring.
+Experimental. The API changes between 0.x versions, and some subsystems are stubs. Read [requirements](docs/requirements.md) before trying it: a 6.19 kernel is the floor and containers need a seccomp profile that allows io_uring.
 
 ```toml
 [dependencies]

@@ -277,7 +277,7 @@ fn an_accept_loop_in_the_root_ends_on_sigterm() {
     handle.signal_after(Signal::Term, secs(2));
 
     let ended_at = run(fake, async move {
-        let mut listener = MultiAccept::new(0).expect("bind");
+        let mut listener = MultiAccept::new(0).await.expect("bind");
         while let Some(conn) = listener.next().await {
             drop(conn);
         }
@@ -298,7 +298,7 @@ fn an_accept_loop_in_a_spawned_task_misses_sigterm() {
 
     let ended = run(fake, async move {
         let server = spawn(async {
-            let mut listener = MultiAccept::new(0).expect("bind");
+            let mut listener = MultiAccept::new(0).await.expect("bind");
             while let Some(conn) = listener.next().await {
                 drop(conn);
             }

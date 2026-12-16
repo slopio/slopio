@@ -25,11 +25,13 @@ fn test_accept_v6_roundtrip() {
 
     let server = std::thread::spawn(move || {
         main_thread(async move {
-            let mut ma = MultiAccept::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, 0))).unwrap();
-            tx.send(ma.local_addr().unwrap()).unwrap();
+            let mut ma = MultiAccept::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, 0)))
+                .await
+                .unwrap();
+            tx.send(ma.local_addr().await.unwrap()).unwrap();
 
             let socket = ma.next().await.unwrap().unwrap();
-            let peer = socket.peer_addr().unwrap();
+            let peer = socket.peer_addr().await.unwrap();
 
             let buf = Vec::<u8>::with_capacity(64);
             let (res, buf) = socket_recv(&socket, buf).await;
@@ -67,8 +69,10 @@ fn test_accept_v6_is_v6_only() {
 
     let server = std::thread::spawn(move || {
         main_thread(async move {
-            let mut ma = MultiAccept::bind(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))).unwrap();
-            tx.send(ma.local_addr().unwrap()).unwrap();
+            let mut ma = MultiAccept::bind(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)))
+                .await
+                .unwrap();
+            tx.send(ma.local_addr().await.unwrap()).unwrap();
             ma.next().await.is_some()
         })
     });
@@ -94,10 +98,10 @@ fn test_accept_dual_stack_maps_v4_peer() {
 
     let server = std::thread::spawn(move || {
         main_thread(async move {
-            let mut ma = MultiAccept::bind_dual_stack(0).unwrap();
-            tx.send(ma.local_addr().unwrap()).unwrap();
+            let mut ma = MultiAccept::bind_dual_stack(0).await.unwrap();
+            tx.send(ma.local_addr().await.unwrap()).unwrap();
             let socket = ma.next().await.unwrap().unwrap();
-            socket.peer_addr().unwrap()
+            socket.peer_addr().await.unwrap()
         })
     });
 
@@ -115,11 +119,13 @@ fn test_accept_v4_roundtrip() {
 
     let server = std::thread::spawn(move || {
         main_thread(async move {
-            let mut ma = MultiAccept::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
-            tx.send(ma.local_addr().unwrap()).unwrap();
+            let mut ma = MultiAccept::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+                .await
+                .unwrap();
+            tx.send(ma.local_addr().await.unwrap()).unwrap();
 
             let socket = ma.next().await.unwrap().unwrap();
-            let peer = socket.peer_addr().unwrap();
+            let peer = socket.peer_addr().await.unwrap();
 
             let buf = Vec::<u8>::with_capacity(64);
             let (res, buf) = socket_recv(&socket, buf).await;

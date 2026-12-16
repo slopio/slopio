@@ -323,7 +323,7 @@ pub(crate) fn process_multi(
             // Any non-negative result is a freshly-accepted fd we'll never
             // hand to the user — close it (0 is a valid fd).
             if event.result >= 0 {
-                crate::io_driver::sys::close(event.result);
+                crate::io_driver::close_owned_fd(event.result);
             }
             if *last_cqe {
                 MultiProcessResult::AcceptCancelComplete

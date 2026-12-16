@@ -29,7 +29,7 @@ fn test_stream_stops_on_close() {
 
     let reading_thread = std::thread::spawn(move || {
         main_thread_with::<Small, _>(async {
-            let mut multiaccept = MultiAccept::new(9091).unwrap();
+            let mut multiaccept = MultiAccept::new(9091).await.unwrap();
             cv1.notify();
             if let Some(Ok(socket)) = multiaccept.next().await {
                 let mut recv_count = 0;
@@ -58,7 +58,7 @@ fn test_stream_stops_on_abrupt_close_rst() {
 
     let reading_thread = std::thread::spawn(move || {
         main_thread_with::<Small, _>(async {
-            let mut multiaccept = MultiAccept::new(9092).unwrap();
+            let mut multiaccept = MultiAccept::new(9092).await.unwrap();
             cv1.notify();
             if let Some(Ok(socket)) = multiaccept.next().await {
                 let mut recv_count = 0;
@@ -101,7 +101,7 @@ fn test_stream_stops_on_process_kill() {
 
     let reading_thread = std::thread::spawn(move || {
         main_thread_with::<Small, _>(async {
-            let mut multiaccept = MultiAccept::new(9093).unwrap();
+            let mut multiaccept = MultiAccept::new(9093).await.unwrap();
             cv1.notify();
             if let Some(Ok(socket)) = multiaccept.next().await {
                 let mut recv_count = 0;
@@ -143,7 +143,7 @@ fn byte_per_byte() {
 
     let reading_thread = std::thread::spawn(move || {
         main_thread_with::<Small, _>(async {
-            let mut multiaccept = MultiAccept::new(9090).unwrap();
+            let mut multiaccept = MultiAccept::new(9090).await.unwrap();
             cv1.notify();
 
             if let Some(Ok(socket)) = multiaccept.next().await {
@@ -185,7 +185,7 @@ fn test_slow_consumer_triggers_pause() {
 
     let reading_thread = std::thread::spawn(move || {
         main_thread_with::<Small, _>(async move {
-            let mut multiaccept = MultiAccept::new(9095).unwrap();
+            let mut multiaccept = MultiAccept::new(9095).await.unwrap();
             cv1.notify();
             if let Some(Ok(socket)) = multiaccept.next().await {
                 let mut received: Vec<u8> = Vec::new();
@@ -262,7 +262,7 @@ fn test_fast_drain_triggers_resume() {
 
     let reading_thread = std::thread::spawn(move || {
         main_thread_with::<Small, _>(async move {
-            let mut multiaccept = MultiAccept::new(9096).unwrap();
+            let mut multiaccept = MultiAccept::new(9096).await.unwrap();
             cv1.notify();
             if let Some(Ok(socket)) = multiaccept.next().await {
                 let mut received = Vec::new();
@@ -371,7 +371,7 @@ fn test_multishot_slab_entry_reaped_after_eof() {
 
     let reading_thread = std::thread::spawn(move || {
         main_thread_with::<Small, _>(async {
-            let mut multiaccept = MultiAccept::new(9097).unwrap();
+            let mut multiaccept = MultiAccept::new(9097).await.unwrap();
             cv1.notify();
             let socket = multiaccept.next().await.unwrap().unwrap();
 
@@ -414,7 +414,7 @@ fn cqe_before_first_poll_is_not_lost() {
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         main_thread_with::<Small, _>(async move {
-            let mut multiaccept = MultiAccept::new(9197).unwrap();
+            let mut multiaccept = MultiAccept::new(9197).await.unwrap();
             cv1.notify();
             let socket = multiaccept.next().await.unwrap().unwrap();
             let mut multirecv = MultiRecv::<Small>::new(socket);
@@ -443,7 +443,7 @@ fn paused_queue_is_delivered_without_more_traffic() {
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         main_thread_with::<Small, _>(async move {
-            let mut multiaccept = MultiAccept::new(9195).unwrap();
+            let mut multiaccept = MultiAccept::new(9195).await.unwrap();
             cv1.notify();
             let socket = multiaccept.next().await.unwrap().unwrap();
             let mut multirecv = MultiRecv::<Small, _, 2>::with_queue_size(socket);
@@ -482,7 +482,7 @@ fn an_accepted_socket_is_close_on_exec() {
 
     let server = std::thread::spawn(move || {
         main_thread_with::<Small, _>(async {
-            let mut multiaccept = MultiAccept::new(9198).unwrap();
+            let mut multiaccept = MultiAccept::new(9198).await.unwrap();
             cv1.notify();
             let socket = multiaccept.next().await.unwrap().unwrap();
             unsafe { libc::fcntl(socket.fd(), libc::F_GETFD) }
@@ -506,8 +506,10 @@ fn an_accepted_socket_is_close_on_exec() {
 #[test]
 fn a_stopped_stream_hands_back_a_socket_with_no_hole() {
     let got = main_thread_with::<Small, _>(async {
-        let mut listener = MultiAccept::bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let addr = listener.local_addr().unwrap();
+        let mut listener = MultiAccept::bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let addr = listener.local_addr().await.unwrap();
         let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
         let client = std::thread::spawn(move || {
             let mut client = TcpStream::connect(addr).unwrap();
@@ -552,8 +554,10 @@ fn switching_between_the_stream_and_plain_reads_keeps_every_byte() {
     let pattern = |i: usize| (i * 31 % 251) as u8;
 
     let (got, switches) = main_thread_with::<Small, _>(async move {
-        let mut listener = MultiAccept::bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let addr = listener.local_addr().unwrap();
+        let mut listener = MultiAccept::bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let addr = listener.local_addr().await.unwrap();
         let client = std::thread::spawn(move || {
             let mut client = TcpStream::connect(addr).unwrap();
             client.set_nodelay(true).unwrap();

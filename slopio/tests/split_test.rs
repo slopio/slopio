@@ -27,7 +27,7 @@ fn test_split_write_from_spawned_task() {
 
     let server = std::thread::spawn(move || {
         main_thread_with::<Small, _>(async {
-            let mut multiaccept = MultiAccept::new(9101).unwrap();
+            let mut multiaccept = MultiAccept::new(9101).await.unwrap();
             cv1.notify();
             let socket = multiaccept.next().await.unwrap().unwrap();
             let (read, write) = socket.into_split();
@@ -68,7 +68,7 @@ fn test_split_reunite() {
 
     let server = std::thread::spawn(move || {
         main_thread_with::<Small, _>(async {
-            let mut multiaccept = MultiAccept::new(9102).unwrap();
+            let mut multiaccept = MultiAccept::new(9102).await.unwrap();
             cv1.notify();
             let first = multiaccept.next().await.unwrap().unwrap();
             let second = multiaccept.next().await.unwrap().unwrap();
@@ -113,7 +113,7 @@ fn test_split_shutdown_write_keeps_reading() {
 
     let server = std::thread::spawn(move || {
         main_thread_with::<Small, _>(async {
-            let mut multiaccept = MultiAccept::new(9103).unwrap();
+            let mut multiaccept = MultiAccept::new(9103).await.unwrap();
             cv1.notify();
             let socket = multiaccept.next().await.unwrap().unwrap();
             let (read, write) = socket.into_split();

@@ -97,6 +97,116 @@ const OP_OPENAT: u8 = opcode::OpenAt::CODE;
 const OP_STATX: u8 = opcode::Statx::CODE;
 const OP_ASYNC_CANCEL: u8 = opcode::AsyncCancel::CODE;
 const OP_CLOSE: u8 = opcode::Close::CODE;
+const OP_SOCKET: u8 = opcode::Socket::CODE;
+const OP_BIND: u8 = opcode::Bind::CODE;
+const OP_LISTEN: u8 = opcode::Listen::CODE;
+const OP_SHUTDOWN: u8 = opcode::Shutdown::CODE;
+const OP_URING_CMD: u8 = opcode::UringCmd16::CODE;
+
+/// `SOCKET_URING_OP_*`, the command of a socket `URING_CMD`.
+const SOCKET_GETSOCKOPT: u32 = 2;
+const SOCKET_SETSOCKOPT: u32 = 3;
+const SOCKET_GETSOCKNAME: u32 = 5;
+
+/// The result of a socket control op, answered from the fd table; `None` for
+/// any other op. The kernel finishes these without waiting on a peer, so they
+/// complete at submit, like a close.
+fn control(sqe: &Sqe) -> Option<i32> {
+    let answer = |r: std::io::Result<i32>| match r {
+        Ok(n) => n,
+        Err(e) => -e.raw_os_error().expect("an errno"),
+    };
+    let result = match sqe.opcode {
+        // `fd` is the domain; the type and protocol are not modelled.
+        OP_SOCKET => fds::socket(sqe.fd),
+        OP_BIND => {
+            // SAFETY: a `BIND` names the address in `addr`, kept alive by the
+            // submitting future until its op completes.
+            let storage = unsafe { read_sockaddr(sqe.addr, sqe.off as usize) };
+            let addr = crate::io_driver::sys::decode_sockaddr(&storage)
+                .expect("BIND of an address family the runtime never builds");
+            answer(fds::bind(sqe.fd, addr).map(|()| 0))
+        }
+        OP_LISTEN | OP_SHUTDOWN => answer(fds::check_socket(sqe.fd).map(|()| 0)),
+        OP_URING_CMD => answer(socket_command(sqe)),
+        _ => return None,
+    };
+    Some(result)
+}
+
+/// A socket `URING_CMD`. Its fields sit in the sqe's unions: the command in
+/// the low half of `off`, level and option name in the halves of `addr`,
+/// `optlen` where [`Sqe::splice_fd_in`] is, and the value's address in `addr3`.
+fn socket_command(sqe: &Sqe) -> std::io::Result<i32> {
+    let errno = std::io::Error::from_raw_os_error;
+    let optlen = sqe.splice_fd_in as u32;
+    match sqe.off as u32 {
+        SOCKET_SETSOCKOPT => fds::check_socket(sqe.fd).map(|()| 0),
+        SOCKET_GETSOCKOPT => {
+            let (level, name) = (sqe.addr as u32 as i32, (sqe.addr >> 32) as i32);
+            if level != libc::SOL_SOCKET {
+                return Err(errno(libc::EOPNOTSUPP));
+            }
+            fds::check_socket(sqe.fd)?;
+            // No packet reached a simulated socket on any CPU: the kernel's
+            // unset value. Nothing else is read through the ring.
+            assert_eq!(
+                name,
+                libc::SO_INCOMING_CPU,
+                "getsockopt of option {name}, which the simulator does not model",
+            );
+            let value: libc::c_int = -1;
+            let len = (optlen as usize).min(size_of::<libc::c_int>());
+            // SAFETY: `addr3` points at `optlen` bytes the submitting future keeps
+            // alive until its op completes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    (&value as *const libc::c_int).cast::<u8>(),
+                    sqe.addr3 as *mut u8,
+                    len,
+                );
+            }
+            Ok(len as i32)
+        }
+        SOCKET_GETSOCKNAME => {
+            let addr = match optlen {
+                0 => fds::local_addr(sqe.fd)?,
+                1 => fds::peer_addr(sqe.fd)?,
+                _ => return Err(errno(libc::EINVAL)),
+            };
+            let (storage, len) = crate::io_driver::sys::encode_sockaddr(&addr);
+            // SAFETY: `addr` and `addr3` point at the address and its length,
+            // kept alive by the submitting future until its op completes.
+            unsafe {
+                let room = sqe.addr3 as *mut libc::socklen_t;
+                let n = (*room).min(len) as usize;
+                std::ptr::copy_nonoverlapping(
+                    (&storage as *const libc::sockaddr_storage).cast::<u8>(),
+                    sqe.addr as *mut u8,
+                    n,
+                );
+                *room = len;
+            }
+            Ok(0)
+        }
+        other => panic!("socket command {other}, which the simulator does not model"),
+    }
+}
+
+/// Copy `len` bytes of a caller's sockaddr into a whole `sockaddr_storage`.
+unsafe fn read_sockaddr(addr: u64, len: usize) -> libc::sockaddr_storage {
+    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let len = len.min(size_of::<libc::sockaddr_storage>());
+    // SAFETY: the caller's contract.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            addr as *const u8,
+            (&mut storage as *mut libc::sockaddr_storage).cast::<u8>(),
+            len,
+        );
+    }
+    storage
+}
 
 enum Class {
     /// The kernel finishes these alone: sends, writes, opens, cancels. A
@@ -1724,6 +1834,14 @@ impl FakeRing {
                 state.cq.push_back(Completion {
                     user_data: sqe.user_data,
                     result: 0,
+                    flags: 0,
+                });
+                continue;
+            }
+            if let Some(result) = control(&sqe) {
+                state.cq.push_back(Completion {
+                    user_data: sqe.user_data,
+                    result,
                     flags: 0,
                 });
                 continue;

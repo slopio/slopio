@@ -65,9 +65,9 @@ fn a_thread_outside_a_topology_leaves_the_kernels_hash() {
             let options = thread_options().expect("readable while the runtime runs");
             assert_eq!((options.thread_id, options.cpu), (None, None));
             assert!(!options.net.steer_connections);
-            let listener = MultiAccept::bind(any_port()).unwrap();
+            let listener = MultiAccept::bind(any_port()).await.unwrap();
             assert_eq!(so_incoming_cpu(listener.socket().fd()), -1);
-            let udp = UdpSocket::bind_addr(any_port()).unwrap();
+            let udp = UdpSocket::bind_addr(any_port()).await.unwrap();
             assert_eq!(so_incoming_cpu(udp.fd()), -1);
         });
         assert_eq!(thread_options(), None, "cleared once the runtime returns");
@@ -100,19 +100,24 @@ struct Seen {
 
 type Log = Arc<Mutex<Vec<Seen>>>;
 
-fn binds_one(log: &Log, steered: bool) -> impl Fn(WorkerContext) -> std::future::Ready<()> + use<> {
+fn binds_one(
+    log: &Log,
+    steered: bool,
+) -> impl Fn(WorkerContext) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> + use<> {
     let log = log.clone();
     move |_| {
-        let listener = MultiAccept::bind(any_port()).unwrap();
-        let udp = UdpSocket::bind_addr(any_port()).unwrap();
-        log.lock().unwrap().push(Seen {
-            steered,
-            pinned: affinity(),
-            cpu: thread_options().unwrap().cpu,
-            value: so_incoming_cpu(listener.socket().fd()),
-            udp: so_incoming_cpu(udp.fd()),
-        });
-        std::future::ready(())
+        let log = log.clone();
+        Box::pin(async move {
+            let listener = MultiAccept::bind(any_port()).await.unwrap();
+            let udp = UdpSocket::bind_addr(any_port()).await.unwrap();
+            log.lock().unwrap().push(Seen {
+                steered,
+                pinned: affinity(),
+                cpu: thread_options().unwrap().cpu,
+                value: so_incoming_cpu(listener.socket().fd()),
+                udp: so_incoming_cpu(udp.fd()),
+            });
+        })
     }
 }
 
@@ -179,10 +184,14 @@ fn stats_after_one_accept(options: RuntimeOptions) -> Vec<SteeringStats> {
     topology.per_core::<(), _, _>(options, move |_| {
         let log = log.clone();
         async move {
-            let mut listener = MultiAccept::bind(any_port()).unwrap();
+            let mut listener = MultiAccept::bind(any_port()).await.unwrap();
             // Over loopback the handshake is processed on the connecting CPU: this one.
-            let _client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-            let _accepted = listener.next().await.unwrap().unwrap();
+            let _client =
+                std::net::TcpStream::connect(listener.local_addr().await.unwrap()).unwrap();
+            let accepted = listener.next().await.unwrap().unwrap();
+            // The CPU is read by a getsockopt submitted with the accept's
+            // completion; any later op on the ring completes after it.
+            accepted.local_addr().await.unwrap();
             log.lock().unwrap().push(steering_stats());
         }
     });

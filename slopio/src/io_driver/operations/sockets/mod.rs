@@ -3,11 +3,10 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use crate::io_driver::ParkedFd;
-use crate::io_driver::sys;
-use std::io;
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use self::control::{Arg, SocketCtl};
 use self::send_control_record::{WriteControlRecord, socket_send_control_record};
 use self::send_vectored::{WriteVectoredSocket, socket_send_vectored};
 use self::send_vectored_fixed_zc::{WriteVectoredFixedSocketZc, socket_send_vectored_fixed_zc};
@@ -17,6 +16,7 @@ use crate::io_driver::PooledBuf;
 use crate::io_driver::operations::IoBuf;
 
 pub mod connect;
+pub mod control;
 pub mod managed_recv;
 pub mod multi_accept;
 pub mod multi_recv;
@@ -172,43 +172,43 @@ impl SocketWrapper {
         socket_send_control_record(self, record_type, payload)
     }
 
-    pub fn set_nodelay(&self, on: bool) -> io::Result<()> {
-        self.set_opt(libc::IPPROTO_TCP, libc::TCP_NODELAY, &(on as c_int))
+    pub fn set_nodelay(&self, on: bool) -> SocketCtl<()> {
+        self.set_int(libc::IPPROTO_TCP, libc::TCP_NODELAY, on as c_int)
     }
 
-    pub fn set_keepalive(&self, on: bool) -> io::Result<()> {
-        self.set_opt(libc::SOL_SOCKET, libc::SO_KEEPALIVE, &(on as c_int))
+    pub fn set_keepalive(&self, on: bool) -> SocketCtl<()> {
+        self.set_int(libc::SOL_SOCKET, libc::SO_KEEPALIVE, on as c_int)
     }
 
-    pub fn set_reuseaddr(&self, on: bool) -> io::Result<()> {
-        self.set_opt(libc::SOL_SOCKET, libc::SO_REUSEADDR, &(on as c_int))
+    pub fn set_reuseaddr(&self, on: bool) -> SocketCtl<()> {
+        self.set_int(libc::SOL_SOCKET, libc::SO_REUSEADDR, on as c_int)
     }
 
-    pub fn set_reuseport(&self, on: bool) -> io::Result<()> {
-        self.set_opt(libc::SOL_SOCKET, libc::SO_REUSEPORT, &(on as c_int))
+    pub fn set_reuseport(&self, on: bool) -> SocketCtl<()> {
+        self.set_int(libc::SOL_SOCKET, libc::SO_REUSEPORT, on as c_int)
     }
 
-    pub fn set_recv_buffer_size(&self, size: usize) -> io::Result<()> {
-        self.set_opt(libc::SOL_SOCKET, libc::SO_RCVBUF, &(size as c_int))
+    pub fn set_recv_buffer_size(&self, size: usize) -> SocketCtl<()> {
+        self.set_int(libc::SOL_SOCKET, libc::SO_RCVBUF, size as c_int)
     }
 
-    pub fn set_send_buffer_size(&self, size: usize) -> io::Result<()> {
-        self.set_opt(libc::SOL_SOCKET, libc::SO_SNDBUF, &(size as c_int))
+    pub fn set_send_buffer_size(&self, size: usize) -> SocketCtl<()> {
+        self.set_int(libc::SOL_SOCKET, libc::SO_SNDBUF, size as c_int)
     }
 
-    pub fn set_defer_accept(&self, secs: u32) -> io::Result<()> {
-        self.set_opt(libc::IPPROTO_TCP, libc::TCP_DEFER_ACCEPT, &(secs as c_int))
+    pub fn set_defer_accept(&self, secs: u32) -> SocketCtl<()> {
+        self.set_int(libc::IPPROTO_TCP, libc::TCP_DEFER_ACCEPT, secs as c_int)
     }
 
-    pub fn set_fastopen(&self, qlen: u32) -> io::Result<()> {
-        self.set_opt(libc::IPPROTO_TCP, libc::TCP_FASTOPEN, &(qlen as c_int))
+    pub fn set_fastopen(&self, qlen: u32) -> SocketCtl<()> {
+        self.set_int(libc::IPPROTO_TCP, libc::TCP_FASTOPEN, qlen as c_int)
     }
 
-    pub fn set_quickack(&self, on: bool) -> io::Result<()> {
-        self.set_opt(libc::IPPROTO_TCP, libc::TCP_QUICKACK, &(on as c_int))
+    pub fn set_quickack(&self, on: bool) -> SocketCtl<()> {
+        self.set_int(libc::IPPROTO_TCP, libc::TCP_QUICKACK, on as c_int)
     }
 
-    pub fn set_linger(&self, dur: Option<Duration>) -> io::Result<()> {
+    pub fn set_linger(&self, dur: Option<Duration>) -> SocketCtl<()> {
         let l = match dur {
             Some(d) => libc::linger {
                 l_onoff: 1,
@@ -219,34 +219,48 @@ impl SocketWrapper {
                 l_linger: 0,
             },
         };
-        self.set_opt(libc::SOL_SOCKET, libc::SO_LINGER, &l)
+        control::set_option(self, libc::SOL_SOCKET, libc::SO_LINGER, Arg::Linger(l))
+    }
+
+    /// Prefer the reuseport group member whose CPU matches `cpu`
+    /// (`SO_INCOMING_CPU`). Set before `listen`/`bind` joins the group.
+    pub fn set_incoming_cpu(&self, cpu: usize) -> SocketCtl<()> {
+        self.set_int(libc::SOL_SOCKET, libc::SO_INCOMING_CPU, cpu as c_int)
+    }
+
+    /// `IPV6_V6ONLY`: a v6 socket serves v6 peers only. Set before bind.
+    pub fn set_only_v6(&self, on: bool) -> SocketCtl<()> {
+        self.set_int(libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, on as c_int)
+    }
+
+    /// Any `int`-valued option, at any level.
+    pub fn set_int(&self, level: c_int, name: c_int, value: c_int) -> SocketCtl<()> {
+        control::set_option(self, level, name, Arg::Int(value))
     }
 
     /// Send FIN (`shutdown(SHUT_WR)`): the peer reads to the end of what was
     /// sent before it, and receiving goes on until the descriptor closes.
-    pub fn shutdown_write(&self) -> io::Result<()> {
-        sys::shutdown(self.fd(), libc::SHUT_WR)
+    pub fn shutdown_write(&self) -> SocketCtl<()> {
+        control::shutdown(self, libc::SHUT_WR)
     }
 
-    /// Local end of the connection (`getsockname`). One syscall per call.
-    pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        sys::local_addr(self.fd())
+    /// Local end of the socket (`getsockname`).
+    pub fn local_addr(&self) -> SocketCtl<SocketAddr> {
+        control::socket_name(self, false)
     }
 
-    /// Remote end of the connection (`getpeername`). One syscall per call.
-    pub fn peer_addr(&self) -> io::Result<SocketAddr> {
-        sys::peer_addr(self.fd())
-    }
-
-    fn set_opt<T>(&self, level: c_int, name: c_int, value: &T) -> io::Result<()> {
-        sys::setsockopt(self.fd(), level, name, value)
+    /// Remote end of the connection (`getpeername`).
+    pub fn peer_addr(&self) -> SocketCtl<SocketAddr> {
+        control::socket_name(self, true)
     }
 }
 
 impl SocketWrapper {
+    /// Shut both directions down (`SHUT_RDWR`) and consume the handle, without
+    /// waiting: the shutdown goes through the ring, and the fd closes once it
+    /// and every other operation on the socket are done.
     pub fn sync_shutdown(self) {
-        let _ = sys::shutdown(self.fd(), libc::SHUT_RDWR);
-        // self is dropped here; the fd closes once no operation holds a ref
+        control::shutdown_detached(self, libc::SHUT_RDWR);
     }
 }
 

@@ -16,7 +16,7 @@ fn main() {
     thread_per_core(move |ctx| {
         Box::pin(async move {
             // One listener per worker; SO_REUSEPORT spreads connections across them.
-            let mut accept = MultiAccept::new(port).unwrap();
+            let mut accept = MultiAccept::new(port).await.unwrap();
             eprintln!("worker {} listening on {port}", ctx.thread_id);
             while let Some(socket) = accept.next().await {
                 let Ok(socket) = socket else { continue };

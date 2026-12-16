@@ -328,7 +328,7 @@ fn run_at<R: BufRingSpec>(
     let script = handle.clone();
     let served = RuntimeInner::simulated(fake).block_on::<R, _>(
         async move {
-            let mut listener = MultiAccept::new(0).expect("bind");
+            let mut listener = MultiAccept::new(0).await.expect("bind");
             // Declared before the first poll of the accept, so it is part of
             // the scenario and not a race with it.
             let arrivals = arrivals.into_iter().map(|arrival| vec![arrival]);

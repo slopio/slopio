@@ -16,7 +16,7 @@ use std::time::Duration;
 fn test_multi_accept_single_connection() {
     let handle = std::thread::spawn(|| {
         main_thread(async {
-            let mut ma = MultiAccept::new(8081).unwrap();
+            let mut ma = MultiAccept::new(8081).await.unwrap();
 
             if let Some(Ok(_socket)) = ma.next().await {
                 // Successfully accepted a connection
@@ -41,7 +41,7 @@ fn test_multi_accept_single_connection() {
 fn test_socket_recv_data() {
     let handle = std::thread::spawn(|| {
         main_thread(async {
-            let mut ma = MultiAccept::new(8082).unwrap();
+            let mut ma = MultiAccept::new(8082).await.unwrap();
 
             if let Some(Ok(socket)) = ma.next().await {
                 let buffer = Vec::<u8>::with_capacity(128);
@@ -71,7 +71,7 @@ fn test_socket_recv_data() {
 fn test_socket_send_data() {
     let handle = std::thread::spawn(|| {
         main_thread(async {
-            let mut ma = MultiAccept::new(8083).unwrap();
+            let mut ma = MultiAccept::new(8083).await.unwrap();
 
             if let Some(Ok(socket)) = ma.next().await {
                 let data = b"Response from server";
@@ -99,7 +99,7 @@ fn test_socket_send_data() {
 fn test_echo_server() {
     let handle = std::thread::spawn(|| {
         main_thread(async {
-            let mut ma = MultiAccept::new(8084).unwrap();
+            let mut ma = MultiAccept::new(8084).await.unwrap();
 
             if let Some(Ok(socket)) = ma.next().await {
                 let buffer = Vec::<u8>::with_capacity(128);
@@ -136,7 +136,7 @@ fn test_echo_server() {
 fn test_multiple_recv_send() {
     let handle = std::thread::spawn(|| {
         main_thread(async {
-            let mut ma = MultiAccept::new(8085).unwrap();
+            let mut ma = MultiAccept::new(8085).await.unwrap();
 
             if let Some(Ok(socket)) = ma.next().await {
                 let mut total_bytes = 0;
@@ -194,7 +194,7 @@ fn test_multiple_recv_send() {
 fn test_spawned_socket_handler() {
     let handle = std::thread::spawn(|| {
         main_thread(async {
-            let mut ma = MultiAccept::new(8086).unwrap();
+            let mut ma = MultiAccept::new(8086).await.unwrap();
 
             if let Some(Ok(socket)) = ma.next().await {
                 // Spawn a task to handle the socket
@@ -234,7 +234,7 @@ fn test_spawned_socket_handler() {
 fn test_zero_length_recv() {
     let handle = std::thread::spawn(|| {
         main_thread(async {
-            let mut ma = MultiAccept::new(8087).unwrap();
+            let mut ma = MultiAccept::new(8087).await.unwrap();
 
             if let Some(Ok(socket)) = ma.next().await {
                 let buffer = Vec::<u8>::with_capacity(64);
@@ -271,7 +271,7 @@ fn test_zero_length_recv() {
 fn test_socket_peek_leaves_data_in_queue() {
     let handle = std::thread::spawn(|| {
         main_thread(async {
-            let mut ma = MultiAccept::new(8092).unwrap();
+            let mut ma = MultiAccept::new(8092).await.unwrap();
 
             if let Some(Ok(socket)) = ma.next().await {
                 // Peek twice: both see the bytes, neither consumes them.
@@ -314,7 +314,7 @@ fn test_socket_peek_leaves_data_in_queue() {
 fn test_recv_timeout() {
     let handle = std::thread::spawn(|| {
         main_thread(async {
-            let mut ma = MultiAccept::new(8088).unwrap();
+            let mut ma = MultiAccept::new(8088).await.unwrap();
 
             if let Some(Ok(socket)) = ma.next().await {
                 let buf: Vec<u8> = Vec::with_capacity(128);
@@ -375,7 +375,7 @@ fn test_recv_timeout() {
 fn test_vectored_write() {
     let handle = std::thread::spawn(|| {
         main_thread(async {
-            let mut ma = MultiAccept::new(8089).unwrap();
+            let mut ma = MultiAccept::new(8089).await.unwrap();
 
             if let Some(Ok(socket)) = ma.next().await {
                 let bufs: Vec<&'static [u8]> = vec![
@@ -406,7 +406,7 @@ fn test_vectored_write() {
 fn test_vectored_write_echo() {
     let handle = std::thread::spawn(|| {
         main_thread(async {
-            let mut ma = MultiAccept::new(8090).unwrap();
+            let mut ma = MultiAccept::new(8090).await.unwrap();
 
             if let Some(Ok(socket)) = ma.next().await {
                 // Receive data first
@@ -459,12 +459,12 @@ fn test_vectored_write_partial() {
 
     let server = std::thread::spawn(|| {
         main_thread(async {
-            let mut ma = MultiAccept::new(8094).unwrap();
+            let mut ma = MultiAccept::new(8094).await.unwrap();
             let socket = ma.next().await.unwrap().unwrap();
             // Shrink the send buffer to force partial writes. Linux doubles
             // the requested value internally, so the effective size will be
             // around 8 KB — far smaller than the 1 MB payload.
-            socket.set_send_buffer_size(4096).ok();
+            socket.set_send_buffer_size(4096).await.ok();
 
             // Chunk i is all `(i % 256) as u8`. If chunk-advance is wrong,
             // bytes will shift and the per-chunk pattern assertion will fail.
@@ -524,12 +524,12 @@ fn test_vectored_write_partial() {
 fn test_local_and_peer_addr() {
     let server = std::thread::spawn(|| {
         main_thread(async {
-            let mut ma = MultiAccept::new(8091).unwrap();
+            let mut ma = MultiAccept::new(8091).await.unwrap();
             let accepted = ma.next().await.unwrap().unwrap();
             // On the accepted socket, peer_addr is the client; local_addr is
             // the listener's bound endpoint.
-            let local = accepted.local_addr().unwrap();
-            let peer = accepted.peer_addr().unwrap();
+            let local = accepted.local_addr().await.unwrap();
+            let peer = accepted.peer_addr().await.unwrap();
             (local, peer)
         })
     });
@@ -540,8 +540,8 @@ fn test_local_and_peer_addr() {
         main_thread(async {
             let addr: SocketAddr = "127.0.0.1:8091".parse().unwrap();
             let socket = connect_tcp(addr).await.unwrap();
-            let local = socket.local_addr().unwrap();
-            let peer = socket.peer_addr().unwrap();
+            let local = socket.local_addr().await.unwrap();
+            let peer = socket.peer_addr().await.unwrap();
             (local, peer)
         })
     });
@@ -562,7 +562,7 @@ slopio::define_buf_ring!(pub EofRing, bgid = 0, buffer_size = 4096, ring_size = 
 fn a_managed_recv_reports_eof_as_none() {
     let handle = std::thread::spawn(|| {
         slopio::main_thread_with::<EofRing, _>(async {
-            let mut ma = MultiAccept::new(9199).unwrap();
+            let mut ma = MultiAccept::new(9199).await.unwrap();
             let socket = ma.next().await.unwrap().unwrap();
 
             let data = socket_managed_recv::<EofRing>(&socket).await.unwrap();
