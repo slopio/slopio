@@ -110,6 +110,9 @@ fn ring(options: &RuntimeOptions) -> String {
         };
         flags.push(format!("napi_busy_poll {}{prefer}", duration(budget)));
     }
+    if ring.fixed_files > 0 {
+        flags.push(format!("fixed_files {}", ring.fixed_files));
+    }
     if flags.is_empty() {
         "plain".to_owned()
     } else {

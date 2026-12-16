@@ -411,6 +411,9 @@ impl Ring {
         if let Err(e) = operations::sockets::control::check_kernel(&mut ring) {
             panic!("slopio needs a newer kernel: {e}");
         }
+        if options.fixed_files > 0 {
+            register_file_table(&ring, options.fixed_files);
+        }
         // Dynamic tracking: the kernel polls the queues of the sockets the
         // ring uses, learnt as it uses them.
         if let Some(busy_poll) = options.napi_busy_poll {
@@ -441,6 +444,27 @@ impl Ring {
             RingBackend::Fake(_) => false,
         }
     }
+}
+
+/// Reserve `slots` empty entries in `ring`'s file table, or panic naming the limit.
+fn register_file_table(ring: &IoUring, slots: u32) {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid out-pointer for the call's duration.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0
+        && u64::from(slots) > limit.rlim_cur
+    {
+        panic!(
+            "fixed_files = {slots}, above this process's RLIMIT_NOFILE of {}: \
+             lower it, or raise the limit (`ulimit -n`, systemd `LimitNOFILE=`)",
+            limit.rlim_cur
+        );
+    }
+    ring.submitter()
+        .register_files_sparse(slots)
+        .unwrap_or_else(|e| panic!("registering a file table of {slots} slots failed: {e}"));
 }
 
 impl Default for Ring {

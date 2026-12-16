@@ -26,6 +26,12 @@ pub struct RingOptions {
     /// interface's `napi_defer_hard_irqs` and `gro_flush_timeout` are set,
     /// which are the system's to configure.
     pub napi_prefer_busy_poll: bool,
+    /// Slots in the ring's registered file table (`IORING_REGISTER_FILES2`,
+    /// sparse), reserved when the ring is built: how many sockets this worker
+    /// can hold as direct descriptors at once. The table cannot grow
+    /// afterwards. 0, the default, builds no table. The kernel refuses more
+    /// than the process's `RLIMIT_NOFILE`, which the ring checks first.
+    pub fixed_files: u32,
 }
 
 impl Default for RingOptions {
@@ -38,6 +44,7 @@ impl Default for RingOptions {
             sqpoll_idle: Duration::from_secs(1),
             napi_busy_poll: None,
             napi_prefer_busy_poll: false,
+            fixed_files: 0,
         }
     }
 }
@@ -79,6 +86,11 @@ mod tests {
             .is_ok()
         );
         assert!(RingOptions::default().check().is_ok());
+    }
+
+    #[test]
+    fn no_file_table_by_default() {
+        assert_eq!(RingOptions::default().fixed_files, 0);
     }
 
     #[test]

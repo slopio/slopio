@@ -117,6 +117,7 @@ The `ring` fields are plain switches over the io_uring setup flags:
 | `sqpoll_idle` | 1 s | How long that kernel thread keeps polling after the last submission before it goes to sleep. Only read with `sqpoll`. |
 | `napi_busy_poll` | `None` | NAPI busy polling (Linux 6.9): while the thread waits for completions, it polls the NIC queues its sockets' packets arrive on for up to this long, instead of sleeping until an interrupt. |
 | `napi_prefer_busy_poll` | `false` | With `napi_busy_poll`, the kernel defers the queue's interrupts while the thread polls it. Needs the interface's `napi_defer_hard_irqs` and `gro_flush_timeout` set. |
+| `fixed_files` | `0` | Slots in the ring's registered file table, reserved when the ring is built: how many sockets the thread can hold as direct descriptors at once. The table cannot grow afterwards; `0` builds none. Must not exceed the process's `RLIMIT_NOFILE`, or the thread refuses to start. |
 
 The defaults suit almost every thread: completions are handled in batches, at the moment the thread is ready for them. Turn `defer_taskrun` off and operations are finished at any system call the thread makes. Turn both off and the kernel interrupts the thread whenever an operation completes.
 
