@@ -143,6 +143,90 @@ Smaller:
   "a runtime is already running on this thread" before a nested `block_on`
   touches `TASK_LIST`. Tick it once a test pins it.
 
+## Ring-only socket ops and registered file slots (2026-12-16)
+
+Branch `ring-only-socket-ops`, up to commit c7a0995. Every socket request
+is a ring op now, a ring can reserve a slot table (`RingOptions::fixed_files`),
+and the driver knows whether it closes an fd or a slot (`ClosingHandle`).
+Nothing in the runtime creates into a slot yet.
+
+**Parked, not merged (2026-12-16).** Measured on a 10-core box, Linux 7.0,
+release builds, the gain does not pay for the changes:
+
+- Multishot recv: no difference. The file is looked up once, when the
+  multishot is armed.
+- One-shot send/write: about 5 ns saved per op (`/dev/null` write 77.7 vs
+  72.4 ns; a 64 B TCP send 1-2%, within noise). Uncontended, so the same for
+  long-lived connections: they gain least.
+- Accept/close churn: the shared fd table's lock does collapse when threads do
+  nothing else (`dup`+`close` 262 ns at 1 thread, 5.97 us at 10), but in a TCP
+  server the fd ops are ~0.3 of 4-5 us per connection and fd vs slot stayed
+  within ~5% at 1-6 workers. Might matter on 32-64+ cores at extreme churn;
+  untested here.
+
+What the ring-only ops cost meanwhile: the kernel floor goes to 6.19,
+`shutdown` takes ~14 us instead of ~1.4 us (the kernel runs it in io-wq), and
+setters, `local_addr`/`peer_addr` and binds became async. `connect` costs the
+same (6.4-7.1 us vs 6.9 us on `main`).
+
+### Simulator fidelity
+
+- [ ] **Setup ops complete at submit.** `fake_ring.rs` `control()` answers
+  `SOCKET`, `BIND`, `LISTEN`, `SHUTDOWN` and the `URING_CMD` socket commands
+  inline. The kernel always runs `SHUTDOWN` in io-wq, so its CQE can follow
+  later ops; no seed explores that. Let the timeline delay them, `SHUTDOWN`
+  at least.
+- [ ] **Setup ops never fail.** Two binds to one port both succeed
+  (`fds::bind`), setsockopt never errors, `SOCKET` never hits `EMFILE`. The
+  cleanup when `bind_inner` or `ConnectTcp` fails half way is never exercised.
+  Model `EADDRINUSE`, and let a scenario fail any of them.
+- [ ] **The fd and slot tables are per thread, not per ring.**
+  `FakeRingBuilder::build` calls `fds::reset`, so a second `FakeRing` on one
+  thread wipes the first one's table. Fine while each ring has its thread.
+- [ ] **No I/O on a slot.** Any `IOSQE_FIXED_FILE` op panics ("does not model
+  ops on a slot yet"). Model it when the first handle can live in a slot.
+
+### Before handles live in slots
+
+- [ ] **Measure multishot accept into a full table** on 7.0: the errno, whether
+  the multishot ends, what the client sees. Believed: the kernel accepts the
+  connection, then drops it when no slot is free, so the client gets a closed
+  connection, not a backlog wait.
+- [ ] **Pause accept before the table fills.** Count slots in the driver (taken
+  on a completion into a slot, freed when its close is queued) and pause the
+  multishot at the table size. The count also tells a full table (an explicit
+  error) from the system-wide `ENFILE`, which share the errno.
+- [ ] **Owners store fd or slot.** `SocketInner` and `FdInner` hold a bare fd;
+  their `Drop` builds `ClosingHandle::Fd`. They must record the kind.
+- [ ] **`Handle` trait.** Sealed, `Socket<H = Fd>` picked by the constructor;
+  `fd()` only on the fd kind. Prototype on `SocketWrapper` and one op. Ops on
+  a slot target `Fixed(n)` with `IOSQE_FIXED_FILE`. Open: a hybrid kind or
+  not, whether files and pipes share the trait, how far the parameter spreads
+  (`MultiRecv`, `into_split`).
+- [ ] **Slot constructors.** Only `SOCKET` (connect, binds), `ACCEPT` and
+  `OPENAT` can create into a slot. `FromRawFd` and spawn's pipes give an fd,
+  and would need an explicit install op.
+- [ ] **Accept paths hardcode `ClosingHandle::Fd`** (`close_queued_fds`,
+  `AcceptCancelled`, `MultiAccept::close_pending_fds`). Carry the kind once
+  accept creates into slots.
+- [ ] **Kernel-picked slots only.** Never expose a named slot: it silently
+  replaces the file in it, and an old handle would then reach the new one.
+
+### Other
+
+- [ ] **Setup costs ring round trips.** Connect waits for three ops in
+  sequence, a listener bind about eight. Link them once the driver supports
+  links (`SingleOpState::LinkedSent` is dead code today).
+- [ ] **Fold `CancelledOpen` into `Cancelled`** with a `new: Option<NewFile>`
+  field. Touches the buffer-ring and zero-copy cancel paths.
+- [ ] **The 6.19 floor is inferred**, from GETSOCKNAME's netdev merge in
+  November 2025, and verified only on 7.0. `check_kernel` probes it at startup
+  either way.
+- [ ] **About 15 clippy warnings** in code this branch did not touch (manual
+  no-op wakers, too many arguments, manual `is_multiple_of`, ...).
+- [ ] **Two tests fail on this machine, as on `main`**: `fixed_send_zc`
+  (`ENOMEM`) and `send_control_record` (the `tls` module is not loaded).
+
 ## Open audit items
 
 ### Structural
