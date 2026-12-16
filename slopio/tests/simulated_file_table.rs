@@ -8,8 +8,9 @@ use io_uring::squeue::Entry;
 use io_uring::types::{DestinationSlot, Fd, Fixed};
 use io_uring::{opcode, squeue};
 use slopio::deterministic_testing::{FakeRing, FakeRingHandle, occupied_slots};
-use slopio::io_driver::operations::{Op, OpState};
+use slopio::io_driver::operations::{NewFile, Op, OpState};
 use slopio::runtime::RuntimeInner;
+use std::future::Future;
 
 fn ring(slots: u32) -> (FakeRing, FakeRingHandle) {
     FakeRing::builder()
@@ -154,12 +155,14 @@ fn io_on_a_slot_is_refused_loudly_until_modelled() {
     ring.submit();
 }
 
-/// A TCP socket created straight into a free slot, through the runtime's driver.
+/// A TCP socket created straight into a free slot, through the runtime's
+/// driver, which closes the slot if the op is dropped before it lands.
 struct DirectSocket;
 
-// SAFETY: the entry points at no memory and names no fd, and its result is a
-// slot index, not an fd to close: a slot left behind is freed with the ring.
+// SAFETY: the entry points at no memory and names no fd.
 unsafe impl OpState for DirectSocket {
+    const NEW_FILE: Option<NewFile> = Some(NewFile::Slot);
+
     fn entry(&mut self) -> Entry {
         auto()
     }
@@ -180,6 +183,30 @@ fn a_runtime_over_a_table_of_n_slots_holds_n_direct_sockets() {
             }
             let (full, _) = Op::new(DirectSocket).await;
             assert_eq!(full.unwrap_err().raw_os_error(), Some(libc::ENFILE));
+        },
+        |run| run(),
+    );
+}
+
+/// Poll `op` once, so its entry is queued, then drop it before it completes.
+fn drop_in_flight<S: OpState>(op: Op<S>) {
+    let mut op = std::pin::pin!(op);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(op.as_mut().poll(&mut cx).is_pending());
+}
+
+#[test]
+fn a_slot_landing_after_its_op_was_dropped_is_closed_as_a_slot() {
+    let (fake, handle) = ring(4);
+    RuntimeInner::simulated(fake).block_on::<(), _>(
+        async move {
+            drop_in_flight(Op::new(DirectSocket));
+            // One turn submits the socket and reaps it, the next flushes the close.
+            for _ in 0..3 {
+                slopio::runtime::yield_now().await;
+            }
+            assert!(occupied_slots().is_empty(), "{:?}", occupied_slots());
+            assert!(handle.opened_fds().is_empty());
         },
         |run| run(),
     );

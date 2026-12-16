@@ -7,6 +7,7 @@ pub mod io_traits;
 pub mod op;
 pub mod sockets;
 
+pub use crate::io_driver::NewFile;
 pub use fixed_buf::FixedBufIndex;
 pub use io_traits::{IoBuf, IoBufMut, Slice};
 pub use op::{Op, OpState};

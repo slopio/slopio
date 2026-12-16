@@ -4,17 +4,21 @@
 use std::any::Any;
 
 use io_uring::{opcode, squeue::Entry, types::DestinationSlot};
-use slopio::io_driver::operations::{Op, OpState};
+use std::future::Future;
+
+use slopio::io_driver::operations::{NewFile, Op, OpState};
 use slopio::{RingOptions, main_thread_with_options};
 
-/// A TCP socket created straight into a free slot of the ring's file table.
-/// No `SOCK_CLOEXEC`: a slot is not in the fd table, and the kernel refuses
-/// the flag with `EINVAL`.
+/// A TCP socket created straight into a free slot of the ring's file table,
+/// closed by the driver if the op is dropped before it lands. No
+/// `SOCK_CLOEXEC`: a slot is not in the fd table, and the kernel refuses the
+/// flag with `EINVAL`.
 struct DirectSocket;
 
-// SAFETY: the entry points at no memory and names no fd, and its result is a
-// slot index, not an fd to close: a slot left behind is freed with the ring.
+// SAFETY: the entry points at no memory and names no fd.
 unsafe impl OpState for DirectSocket {
+    const NEW_FILE: Option<NewFile> = Some(NewFile::Slot);
+
     fn entry(&mut self) -> Entry {
         opcode::Socket::new(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_NONBLOCK, 0)
             .file_index(Some(DestinationSlot::auto_target()))
@@ -121,5 +125,37 @@ fn the_kernel_picks_the_next_free_slot_after_the_last_one_touched() {
         assert_eq!(run(at(5)).await, -libc::EINVAL);
         assert_eq!(run(close(9)).await, -libc::EINVAL);
         assert_eq!(run(close(0)).await, -libc::EBADF);
+    });
+}
+
+/// Poll `op` once, so its entry is queued, then drop it before it completes.
+fn drop_in_flight<S: OpState>(op: Op<S>) {
+    let mut op = std::pin::pin!(op);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(op.as_mut().poll(&mut cx).is_pending());
+}
+
+#[test]
+fn a_slot_landing_after_its_op_was_dropped_is_closed_as_a_slot() {
+    main_thread_with_options::<(), _>(with_slots(64).into(), async {
+        // An fd numbered like the slot the dropped socket will land in:
+        // closing that slot as an fd would close this file instead.
+        let decoy = std::fs::File::open("/dev/null").unwrap();
+        let decoy_fd = std::os::fd::AsRawFd::as_raw_fd(&decoy) as u32;
+        assert!(decoy_fd < 63);
+        for expected in 0..decoy_fd {
+            let (slot, _) = Op::new(DirectSocket).await;
+            assert_eq!(slot.unwrap(), expected);
+        }
+        drop_in_flight(Op::new(DirectSocket));
+        // The socket lands, then its close is flushed with the next submit.
+        for _ in 0..2 {
+            run(opcode::Nop::new().build()).await;
+        }
+        // Freed, the slot is where the kernel's next search starts...
+        let (slot, _) = Op::new(DirectSocket).await;
+        assert_eq!(slot.unwrap(), decoy_fd, "the dropped op's slot was closed");
+        // ...and the fd with its number is still open.
+        assert_ne!(unsafe { libc::fcntl(decoy_fd as i32, libc::F_GETFD) }, -1);
     });
 }

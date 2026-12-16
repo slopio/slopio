@@ -9,7 +9,7 @@ use std::task::{Context, Poll, ready};
 
 use io_uring::squeue::Entry;
 
-use crate::io_driver::{IO_DRIVER, operations::OneshotToken};
+use crate::io_driver::{IO_DRIVER, NewFile, operations::OneshotToken};
 
 /// The memory an SQE points into, owned for as long as the kernel may use it.
 ///
@@ -21,8 +21,9 @@ use crate::io_driver::{IO_DRIVER, operations::OneshotToken};
 /// - [`into_keepalive`](Self::into_keepalive) returns `None` only if dropping `self`
 ///   before the terminal CQE frees nothing the kernel uses.
 pub unsafe trait OpState: 'static {
-    /// A non-negative result is a new fd, closed by the driver if the op is dropped.
-    const RESULT_IS_FD: bool = false;
+    /// What a non-negative result creates, if a file: the driver closes it
+    /// if the op is dropped before it lands.
+    const NEW_FILE: Option<NewFile> = None;
 
     fn entry(&mut self) -> Entry;
 
@@ -39,7 +40,7 @@ pub unsafe trait OpState: 'static {
 ///
 /// Resolves to the result and the state. Dropped in flight, it cancels and the
 /// driver holds the state until the terminal CQE, whose result is lost (an fd is
-/// closed if [`OpState::RESULT_IS_FD`]). To survive a lost race, select on `&mut op`
+/// closed if [`OpState::NEW_FILE`] names one). To survive a lost race, select on `&mut op`
 /// instead of moving it in.
 ///
 /// `EBADF` resolves to an error like any other: the entry names its own fd, and the
@@ -93,12 +94,9 @@ impl<S: OpState> Drop for Op<S> {
     fn drop(&mut self) {
         if let Some(token) = self.token.take() {
             let keep = self.state.take().and_then(S::into_keepalive);
-            IO_DRIVER.with(|d| {
-                if S::RESULT_IS_FD {
-                    d.cancel_fd_producing_op(token, keep)
-                } else {
-                    d.cancel_single_op_keep(token, None, keep, None)
-                }
+            IO_DRIVER.with(|d| match S::NEW_FILE {
+                Some(new) => d.cancel_file_producing_op(token, new, keep),
+                None => d.cancel_single_op_keep(token, None, keep, None),
             });
         }
     }

@@ -53,7 +53,7 @@ impl SocketInner {
 
 impl Drop for SocketInner {
     fn drop(&mut self) {
-        crate::io_driver::close_owned_fd(self.fd);
+        crate::io_driver::close_handle(crate::io_driver::ClosingHandle::Fd(self.fd));
     }
 }
 

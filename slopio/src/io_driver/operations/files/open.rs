@@ -157,7 +157,9 @@ impl Drop for OpenFile {
             // any in-flight kernel access after cancel.
             let filename = std::mem::take(&mut self.filename);
             let keep: Box<dyn Any> = Box::new(filename);
-            IO_DRIVER.with(|d| d.cancel_fd_producing_op(token, Some(keep)));
+            IO_DRIVER.with(|d| {
+                d.cancel_file_producing_op(token, crate::io_driver::NewFile::Fd, Some(keep))
+            });
         }
     }
 }

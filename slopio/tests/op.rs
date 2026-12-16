@@ -14,7 +14,7 @@ use io_uring::{
     squeue::Entry,
     types::{Fd, Timespec},
 };
-use slopio::io_driver::operations::{Op, OpState};
+use slopio::io_driver::operations::{NewFile, Op, OpState};
 use slopio::runtime::main_thread;
 use slopio::runtime::select::{SelectResult, select};
 use slopio::runtime::time::Sleep;
@@ -141,7 +141,7 @@ fn op_in_a_select_cancels_when_the_timer_wins() {
 struct OpenOp(CString);
 
 unsafe impl OpState for OpenOp {
-    const RESULT_IS_FD: bool = true;
+    const NEW_FILE: Option<NewFile> = Some(NewFile::Fd);
 
     fn entry(&mut self) -> Entry {
         opcode::OpenAt::new(Fd(libc::AT_FDCWD), self.0.as_ptr())

@@ -140,8 +140,8 @@ pub(crate) enum SingleProcessResult {
         /// Bytes the completion delivered into the buffer.
         len: u32,
     },
-    /// A cancelled open still produced an fd nobody will own: close it.
-    CancelledFd(i32),
+    /// A cancelled open still produced a file nobody will own: close it.
+    CancelledFd(crate::io_driver::ClosingHandle),
     InvalidState(&'static str),
 }
 
@@ -211,9 +211,10 @@ pub(crate) fn process_single(op_state: &mut SingleOpState, data: CQEData) -> Sin
         }
         SingleOpState::Ended(_) => SingleProcessResult::InvalidState("received CQE for ended op"),
         SingleOpState::LinkedSent(_next) => SingleProcessResult::LinkCompleted,
-        SingleOpState::CancelledOpen { .. } => {
+        SingleOpState::CancelledOpen { new, .. } => {
             if data.result >= 0 {
-                SingleProcessResult::CancelledFd(data.result)
+                let handle = crate::io_driver::ClosingHandle::new(*new, data.result as u32);
+                SingleProcessResult::CancelledFd(handle)
             } else {
                 SingleProcessResult::CancelComplete
             }
@@ -323,7 +324,7 @@ pub(crate) fn process_multi(
             // Any non-negative result is a freshly-accepted fd we'll never
             // hand to the user — close it (0 is a valid fd).
             if event.result >= 0 {
-                crate::io_driver::close_owned_fd(event.result);
+                crate::io_driver::close_handle(crate::io_driver::ClosingHandle::Fd(event.result));
             }
             if *last_cqe {
                 MultiProcessResult::AcceptCancelComplete

@@ -23,7 +23,7 @@ impl FdInner {
 
 impl Drop for FdInner {
     fn drop(&mut self) {
-        crate::io_driver::close_owned_fd(self.fd);
+        crate::io_driver::close_handle(crate::io_driver::ClosingHandle::Fd(self.fd));
     }
 }
 

@@ -95,7 +95,7 @@ pub struct IODriver {
     /// Fds whose last ref dropped, awaiting a close SQE at the next submit.
     /// Deferred because a ref parked in a slab keepalive drops mid-CQ-
     /// processing, where pushing an SQE would alias the ring borrow.
-    pending_closes: UnsafeCell<Vec<i32>>,
+    pending_closes: UnsafeCell<Vec<ClosingHandle>>,
     /// Multishot user_data whose pause cancel was decided mid-CQ-processing,
     /// pushed once the ring borrow of that loop has ended.
     pending_pause_cancels: UnsafeCell<Vec<u64>>,
@@ -103,8 +103,8 @@ pub struct IODriver {
 
 impl Drop for IODriver {
     fn drop(&mut self) {
-        for fd in self.pending_closes.get_mut().drain(..) {
-            sys::close(fd);
+        for handle in self.pending_closes.get_mut().drain(..) {
+            handle.close_without_ring();
         }
     }
 }
@@ -595,8 +595,8 @@ impl IODriver {
                     SingleProcessResult::CancelComplete => {
                         slab.remove_raw(index);
                     }
-                    SingleProcessResult::CancelledFd(fd) => {
-                        self.close_fd(fd);
+                    SingleProcessResult::CancelledFd(handle) => {
+                        self.close(handle);
                         slab.remove_raw(index);
                     }
                     SingleProcessResult::LinkCompleted => {
@@ -1539,11 +1539,13 @@ impl IODriver {
         };
     }
 
-    /// Cancel an op whose successful result is a new fd (`openat`): an fd
-    /// that lands after the drop is closed instead of leaked.
-    pub(crate) fn cancel_fd_producing_op(
+    /// Cancel an op whose successful result is a new file of kind `new`
+    /// (`openat`, `socket`): one that lands after the drop is closed instead
+    /// of leaked.
+    pub(crate) fn cancel_file_producing_op(
         &self,
         token: OneshotToken,
+        new: NewFile,
         keepalive: Option<Box<dyn std::any::Any>>,
     ) {
         let slab = unsafe { &mut *self.slab.get() };
@@ -1551,12 +1553,13 @@ impl IODriver {
             let result = meta.result;
             slab.remove(&token);
             if result >= 0 {
-                self.close_fd(result);
+                self.close(ClosingHandle::new(new, result as u32));
             }
             return;
         }
         self.send_singleop_cancel_event(&token);
         *slab.get_mut(&token).unwrap() = SingleOpState::CancelledOpen {
+            new,
             keepalive: keepalive.map(CancelKeepalive),
         };
     }
@@ -1571,21 +1574,22 @@ impl IODriver {
         ring_inner.add(&cancel_op);
     }
 
-    /// Queue a fire-and-forget close for `fd`, flushed at the next submit.
-    pub(crate) fn close_fd(&self, fd: i32) {
-        unsafe { (*self.pending_closes.get()).push(fd) };
+    /// Queue a fire-and-forget close of an fd or a slot, flushed at the next
+    /// submit.
+    pub(crate) fn close(&self, handle: ClosingHandle) {
+        unsafe { (*self.pending_closes.get()).push(handle) };
     }
 
     /// Turn queued closes into `IORING_OP_CLOSE` SQEs with ignored CQEs.
     fn flush_pending_closes(&self) {
-        let fds = unsafe { &mut *self.pending_closes.get() };
-        if fds.is_empty() {
+        let pending = unsafe { &mut *self.pending_closes.get() };
+        if pending.is_empty() {
             return;
         }
         let ring = unsafe { &mut *self.ring.get() };
-        for fd in fds.drain(..) {
-            let entry = opcode::Close::new(io_uring::types::Fd(fd))
-                .build()
+        for handle in pending.drain(..) {
+            let entry = handle
+                .close_entry()
                 .user_data(UserData::ignored_only().into_bits());
             ring.add(&entry);
         }
@@ -1710,7 +1714,7 @@ impl IODriver {
         };
         while let Some(event) = queue.pop() {
             if event.result >= 0 {
-                self.close_fd(event.result);
+                self.close(ClosingHandle::Fd(event.result));
             }
         }
     }
@@ -1847,12 +1851,59 @@ fn unpark(inbox_parked: &mut bool, inbox_waker: &mut Option<Waker>, parked: &mut
     }
 }
 
-/// Close an owned fd: through the ring inside the runtime, synchronously outside it.
-pub(crate) fn close_owned_fd(fd: i32) {
+/// Close an owned fd or slot: through the ring inside the runtime. Outside it,
+/// an fd is closed synchronously and a slot needs nothing: it lived in a ring's
+/// table, and that ring is gone.
+pub(crate) fn close_handle(handle: ClosingHandle) {
     IO_DRIVER.try_with(|driver| match driver {
-        Some(d) => d.close_fd(fd),
-        None => sys::close(fd),
+        Some(d) => d.close(handle),
+        None => handle.close_without_ring(),
     });
+}
+
+/// What an op's non-negative result is, when it creates a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NewFile {
+    /// An fd in the process's fd table.
+    Fd,
+    /// An index in the ring's registered file table, picked by the kernel
+    /// (`IORING_FILE_INDEX_ALLOC`).
+    Slot,
+}
+
+/// A file the runtime is closing: an fd, or a slot in this thread's ring's
+/// registered file table. Built only to be closed. The two share a number
+/// space, and closing one as the other closes an unrelated file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClosingHandle {
+    Fd(RawFd),
+    Slot(u32),
+}
+
+impl ClosingHandle {
+    /// The file numbered `n` that an op of kind `new` created.
+    pub(crate) fn new(new: NewFile, n: u32) -> Self {
+        match new {
+            NewFile::Fd => Self::Fd(n as RawFd),
+            NewFile::Slot => Self::Slot(n),
+        }
+    }
+
+    fn close_entry(self) -> squeue::Entry {
+        match self {
+            Self::Fd(fd) => opcode::Close::new(io_uring::types::Fd(fd)).build(),
+            Self::Slot(slot) => opcode::Close::new(io_uring::types::Fixed(slot)).build(),
+        }
+    }
+
+    /// The close when no ring is left to run it.
+    fn close_without_ring(self) {
+        match self {
+            Self::Fd(fd) => sys::close(fd),
+            // The table went with its ring.
+            Self::Slot(_) => {}
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1884,8 +1935,9 @@ enum SingleOpState {
         #[allow(dead_code)]
         parked_fd: Option<ParkedFd>,
     },
-    /// A cancelled op whose success result is an fd with no owner left.
+    /// A cancelled op whose success result is a file with no owner left.
     CancelledOpen {
+        new: NewFile,
         #[allow(dead_code)]
         keepalive: Option<CancelKeepalive>,
     },

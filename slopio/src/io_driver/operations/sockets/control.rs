@@ -234,7 +234,7 @@ pub(crate) fn shutdown_detached(socket: SocketWrapper, how: c_int) {
     let entry = opcode::Shutdown::new(Fd(socket.fd()), how).build();
     // Outside a runtime there is no ring; the close that follows still ends the
     // connection.
-    let _ = IO_DRIVER.try_with(|d| {
+    IO_DRIVER.try_with(|d| {
         if let Some(d) = d {
             d.push_detached_op(entry, None, socket.into_parked());
         }
@@ -354,7 +354,8 @@ impl Drop for NewSocket {
     fn drop(&mut self) {
         // A socket that lands after the drop is closed, not leaked.
         if let Some(token) = self.token.take() {
-            IO_DRIVER.with(|d| d.cancel_fd_producing_op(token, None));
+            IO_DRIVER
+                .with(|d| d.cancel_file_producing_op(token, crate::io_driver::NewFile::Fd, None));
         }
     }
 }

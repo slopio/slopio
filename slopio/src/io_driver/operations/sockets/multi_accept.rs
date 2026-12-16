@@ -217,7 +217,7 @@ impl<const QUEUE_SIZE: usize> MultiAccept<QUEUE_SIZE> {
     fn close_pending_fds(&mut self) {
         while let Some(event) = self.sockets.pop() {
             if event.result >= 0 {
-                crate::io_driver::close_owned_fd(event.result);
+                crate::io_driver::close_handle(crate::io_driver::ClosingHandle::Fd(event.result));
             }
         }
     }
