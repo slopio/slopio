@@ -1,21 +1,20 @@
-/// What a worker installs around its root future: a span collector under
-/// `tracing`, built on the worker by a factory; nothing otherwise.
+/// What a worker runs its root future in: a span collector under `tracing`,
+/// built on the worker by a factory; nothing otherwise.
 pub trait Telemetry {
-    fn install<O>(&self, run: impl FnOnce() -> O) -> O;
+    fn run<F: Future>(&self, root: F) -> impl Future<Output = F::Output>;
 }
 
 #[cfg(feature = "tracing")]
 impl<C: crate::tracing::Collector + 'static, M: Fn() -> C> Telemetry for M {
-    fn install<O>(&self, run: impl FnOnce() -> O) -> O {
-        let sink = crate::tracing::init_trace_sink(self());
-        crate::tracing::TRACING_SINK.set(&sink, run)
+    async fn run<F: Future>(&self, root: F) -> F::Output {
+        crate::tracing::traced(self(), root).await
     }
 }
 
 #[cfg(not(feature = "tracing"))]
 impl Telemetry for () {
-    fn install<O>(&self, run: impl FnOnce() -> O) -> O {
-        run()
+    fn run<F: Future>(&self, root: F) -> impl Future<Output = F::Output> {
+        root
     }
 }
 

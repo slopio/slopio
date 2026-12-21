@@ -12,7 +12,6 @@ pub mod net;
 pub mod runtime;
 pub mod streams;
 pub mod task;
-#[cfg(feature = "tracing")]
 pub mod tracing;
 
 /// Provided buffer ring memory, under the driver's buffer rings.
@@ -88,7 +87,7 @@ fn main_thread_on<R: BufRingSet, T: Telemetry, F: Future>(
     f: F,
 ) -> F::Output {
     ignore_sigpipe();
-    RuntimeInner::with_options(options).block_on::<R, F>(f, |run| telemetry.install(run))
+    RuntimeInner::with_options(options).block_on::<R, _>(telemetry.run(f), |run| run())
 }
 
 /// Set `SIGPIPE`'s disposition to `SIG_IGN` for the whole process.

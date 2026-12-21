@@ -7,7 +7,7 @@
 //! eliminated entirely by the optimiser — no allocation, no `format_args!`
 //! evaluation, no thread-local lookup.
 
-/// Emit an event at `$lvl` on the current span.
+/// Emit an event at `$lvl` on the current span, or on its own without one.
 ///
 /// ```ignore
 /// event!(Level::Info, "user logged in");
@@ -15,14 +15,9 @@
 /// ```
 #[macro_export]
 macro_rules! event {
-    ($lvl:expr, $msg:literal $(,)?) => {{
+    ($lvl:expr, $($arg:tt)+) => {{
         if $crate::tracing::level_enabled($lvl) {
-            $crate::tracing::event($lvl, $msg);
-        }
-    }};
-    ($lvl:expr, $fmt:literal, $($arg:tt)+) => {{
-        if $crate::tracing::level_enabled($lvl) {
-            $crate::tracing::event($lvl, &::std::format!($fmt, $($arg)+));
+            $crate::tracing::event($lvl, ::core::format_args!($($arg)+));
         }
     }};
 }
@@ -52,41 +47,19 @@ macro_rules! trace {
     ($($arg:tt)*) => { $crate::event!($crate::tracing::Level::Trace, $($arg)*) };
 }
 
-/// Open a span at `$lvl` rooted in the current trace. Returns a
-/// [`crate::tracing::Span`] RAII guard — drop ends the span.
+/// Open a [`Span`](crate::tracing::Span) at `$lvl` under the current one.
+///
+/// Holding it does not make it current: run code in it.
 ///
 /// ```ignore
-/// let _s = span!(Level::Info, "handle_request");
+/// handle(stream).instrument(span!(Level::Info, "handle_request")).await;
+/// span!(Level::Debug, "parse").in_scope(|| parse(bytes));
 /// ```
 #[macro_export]
 macro_rules! span {
-    ($lvl:expr, $name:expr) => {{
+    ($lvl:expr, $name:expr $(,)?) => {{
         if $crate::tracing::level_enabled($lvl) {
-            $crate::tracing::new_span($name, $lvl)
-        } else {
-            $crate::tracing::Span::disabled()
-        }
-    }};
-}
-
-/// Start a new trace (new root span) at `$lvl`.
-#[macro_export]
-macro_rules! new_trace {
-    ($lvl:expr, $name:expr) => {{
-        if $crate::tracing::level_enabled($lvl) {
-            $crate::tracing::new_trace($name, $lvl)
-        } else {
-            $crate::tracing::Span::disabled()
-        }
-    }};
-}
-
-/// Start a new trace rooted at a remote parent (extracted from e.g. `traceparent`).
-#[macro_export]
-macro_rules! new_trace_with_parent {
-    ($lvl:expr, $name:expr, $parent:expr) => {{
-        if $crate::tracing::level_enabled($lvl) {
-            $crate::tracing::new_trace_with_parent($name, $lvl, $parent)
+            $crate::tracing::Span::new($name, $lvl)
         } else {
             $crate::tracing::Span::disabled()
         }

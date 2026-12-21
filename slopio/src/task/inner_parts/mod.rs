@@ -5,8 +5,6 @@ use crate::task::{
     handle::Handle,
     inner_parts::typed_task::{TypedTask, Vtable},
 };
-#[cfg(feature = "tracing")]
-use crate::tracing::TaskTelemetry;
 
 pub(crate) mod type_agnostic_task;
 pub(crate) mod typed_task;
@@ -19,11 +17,9 @@ pub struct Metadata {
     /// Live wakers pointing here, plus one while the scheduler polls.
     wakers: Cell<u32>,
     vtable: &'static Vtable,
+    /// Where the task was spawned: what its spans hang under.
     #[cfg(feature = "tracing")]
-    pub(crate) tracing: TaskTelemetry,
-    /// Where the task was spawned, for `tracing::pooled`.
-    #[cfg(feature = "tracing")]
-    place: crate::tracing::pooled::Place,
+    place: crate::tracing::Place,
 }
 
 enum State<T: Future> {

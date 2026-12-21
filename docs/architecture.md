@@ -17,7 +17,7 @@ Everything is in one crate, `slopio`, except the eBPF balancer, `slopio-ebpf-bal
 | `timers`, `buf_ring_memory` | Internal: the two timer stores the event loop drives, a timing wheel for any duration up to one hour and a queue for exactly five seconds, see [time](time.md); and the memory of provided buffer rings. |
 | `tracing`, `deterministic_testing` | Behind the `tracing` and `simulation` features: spans and their export, the simulated kernel. |
 
-Dependencies are few and chosen one by one: `io-uring`, `libc`, `rustix`, `socket2`, `slab`, `bumpalo`, `smallvec`, `pin-project`, `bitfield-struct`, `rand`, and `libmimalloc-sys` for the global allocator. There is no tokio, no `futures`, no `bytes` crate in the runtime's dependencies: what the runtime needs from them it has its own version of, shaped for one thread.
+Dependencies are few and chosen one by one: `io-uring`, `libc`, `rustix`, `socket2`, `slab`, `pin-project`, `bitfield-struct`, and `libmimalloc-sys` for the global allocator. There is no tokio, no `futures`, no `bytes` crate in the runtime's dependencies: what the runtime needs from them it has its own version of, shaped for one thread.
 
 ## One thread, one runtime
 

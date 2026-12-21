@@ -239,11 +239,6 @@ per connection or per timeout:
   (16 B per chunk) on top of the caller's `Vec<B>`, the only send path that
   allocates on the hot path; `send_vectored_fixed_zc` does the same. Fix: a
   reusable per-socket iovec scratch buffer.
-- [ ] **A formatted tracing event allocates twice** when its level is
-  enabled: `info!("x = {}", val)` builds a `String` with `format!`, then
-  `event()` copies it into the span's arena. Fix: an `event_fmt(level,
-  fmt::Arguments)` that `write!`s straight into the arena, called by the
-  macros.
 
 ## Outside this repository
 

@@ -6,8 +6,6 @@ use std::{
     task::{Context, Waker},
 };
 
-#[cfg(feature = "tracing")]
-use crate::tracing::{TaskTelemetry, current_trace_id};
 use crate::{
     runtime::TASK_LIST,
     task::inner_parts::{Data, Metadata, State, type_agnostic_task::TypeAgnosticTask},
@@ -156,12 +154,7 @@ impl<F: Future> TypedTask<F> {
                 wakers: Cell::new(0),
                 vtable: table::<F>(),
                 #[cfg(feature = "tracing")]
-                tracing: match current_trace_id() {
-                    Some(trace_id) => TaskTelemetry::with_trace_id(trace_id),
-                    None => TaskTelemetry::default(),
-                },
-                #[cfg(feature = "tracing")]
-                place: crate::tracing::pooled::Place::current(),
+                place: crate::tracing::Place::current(),
             },
             data: Data {
                 state: State::Running(future),

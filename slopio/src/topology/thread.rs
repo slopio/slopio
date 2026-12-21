@@ -83,5 +83,5 @@ where
     };
     let sq_cpu = sq_cpu.map(|cpu| cpu as u32);
     RuntimeInner::with_peers(n, cpu, peers, options, sq_cpu)
-        .block_on::<R, _>(fut, |run| telemetry.install(run))
+        .block_on::<R, _>(telemetry.run(fut), |run| run())
 }

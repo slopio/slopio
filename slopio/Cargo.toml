@@ -19,7 +19,7 @@ features = ["tracing", "local_debug_collector", "simulation"]
 # compiles away entirely. Also trades away buffer ring mapping hints the kernel
 # is free to ignore, so a ring can be built somewhere there is no kernel.
 simulation = []
-tracing = ["dep:bumpalo", "dep:rand", "dep:smallvec"]
+tracing = []
 local_debug_collector = ["tracing"]
 ebpf_balancer = ["dep:slopio-ebpf-balancer"]
 
@@ -47,10 +47,6 @@ slopio-ebpf-balancer = { workspace = true, optional = true }
 pin-project = "1.1.10"
 slab = "0.4.11"
 socket2 = { version = "0.6.1", features = ["all"] }
-# Only the `tracing` feature uses these.
-bumpalo = { version = "3.20.2", features = ["collections"], optional = true }
-rand = { version = "0.8", optional = true }
-smallvec = { version = "1", features = ["union"], optional = true }
 bitfield-struct = "0.13.0"
 
 # Miri cannot call into mimalloc's C; it runs on its own allocator instead.

@@ -1,0 +1,577 @@
+use std::fmt;
+use std::future::poll_fn;
+use std::task::{Context as TaskContext, Poll, Waker};
+
+use super::data::{
+    KEPT_ATTRIBUTES, KEPT_EVENTS, KEPT_TEXT, MAX_ATTRIBUTES, MAX_EVENT_ATTRIBUTES, MAX_EVENTS,
+    MAX_TEXT,
+};
+use super::worker::{MAX_POOLED, MAX_WAITING, WORKER};
+use super::*;
+
+fn text(span: &SpanData, value: Value) -> &str {
+    match value {
+        Value::Str(s) => span.str(s),
+        other => panic!("not text: {other:?}"),
+    }
+}
+
+#[test]
+fn a_span_reads_back_what_it_recorded() {
+    let exporter = Exporter::install();
+    let outer = Span::root("outer", Level::Info);
+    let inner = Span::under(outer.context().unwrap(), "inner", Level::Info);
+    // Interleaved: each call lands on the span it is made on.
+    outer.attr_str("path", &String::from("/users/42"));
+    inner.attr("rows", 3i64);
+    let user = String::from("bob");
+    inner.event_with(
+        Level::Warn,
+        format_args!("slow for {user}"),
+        &[("db", "eu")],
+    );
+    inner.event(Level::Info, format_args!("done"));
+    let outer_id = outer.context().unwrap().span;
+    drop(outer);
+    drop(inner);
+
+    let batch = exporter.try_next().unwrap();
+    let [outer, inner] = batch.spans().collect::<Vec<_>>()[..] else {
+        panic!("two spans")
+    };
+    assert_eq!(text(outer, outer.attributes[0].value), "/users/42");
+    assert!(outer.events.is_empty());
+    assert_eq!(inner.parent, outer_id);
+    assert_eq!(inner.trace_id, outer.trace_id);
+    assert_eq!(inner.attributes.len(), 1);
+    let [slow, done] = &inner.events[..] else {
+        panic!("two events")
+    };
+    assert_eq!(inner.str(slow.message), "slow for bob");
+    let [db] = inner.event_attributes(slow) else {
+        panic!("one attribute")
+    };
+    assert_eq!((db.key, text(inner, db.value)), ("db", "eu"));
+    assert_eq!(inner.str(done.message), "done");
+    assert!(inner.event_attributes(done).is_empty());
+}
+
+#[test]
+fn a_recycled_span_starts_empty_and_small() {
+    let exporter = Exporter::install();
+    let span = Span::root("large", Level::Info);
+    for _ in 0..100 {
+        span.attr_str("k", &"x".repeat(100));
+        span.event_with(Level::Info, format_args!("e"), &[("k", "v")]);
+    }
+    let address = span.data;
+    drop(span);
+    drop(exporter.try_next());
+
+    let span = Span::root("next", Level::Info);
+    assert_eq!(span.data, address, "not recycled");
+    span.recorder().unwrap().with(|data| {
+        assert!(data.attributes.is_empty() && data.events.is_empty());
+        assert!(data.event_attributes.is_empty() && data.text.is_empty());
+        assert!(data.text.capacity() <= KEPT_TEXT);
+        assert!(data.attributes.capacity() <= KEPT_ATTRIBUTES);
+        assert!(data.events.capacity() <= KEPT_EVENTS);
+    });
+}
+
+#[test]
+fn text_past_the_limit_is_cut_on_a_character() {
+    let span = Span::root("s", Level::Info);
+    span.attr_str("a", &"x".repeat(MAX_TEXT - 1));
+    span.attr_str("b", "é");
+    span.event(Level::Info, format_args!("{}", String::from("late")));
+    span.recorder().unwrap().with(|data| {
+        assert_eq!(text(data, data.attributes[1].value), "");
+        assert_eq!(data.str(data.events[0].message), "l");
+    });
+}
+
+#[test]
+fn the_pool_is_bounded_and_nothing_is_kept_without_an_exporter() {
+    let spans: Vec<_> = (0..MAX_POOLED + 10)
+        .map(|_| Span::root("s", Level::Info))
+        .collect();
+    drop(spans);
+    WORKER.with_borrow(|w| {
+        assert_eq!(w.pool.len(), MAX_POOLED);
+        assert!(w.ended.is_empty());
+    });
+}
+
+/// Polls `future` to its end, `between` running after each pending poll.
+fn drive<F: Future>(future: F, mut between: impl FnMut()) -> F::Output {
+    let mut future = std::pin::pin!(future);
+    let mut cx = TaskContext::from_waker(Waker::noop());
+    loop {
+        match future.as_mut().poll(&mut cx) {
+            Poll::Ready(output) => return output,
+            Poll::Pending => between(),
+        }
+    }
+}
+
+/// Pending `n` times.
+async fn turns(mut n: u32) {
+    poll_fn(|_| match n {
+        0 => Poll::Ready(()),
+        _ => {
+            n -= 1;
+            Poll::Pending
+        }
+    })
+    .await
+}
+
+fn named<'a>(batch: &'a Batch, name: &str) -> &'a SpanData {
+    batch.spans().find(|s| s.name == name).expect(name)
+}
+
+fn messages(span: &SpanData) -> Vec<&str> {
+    span.events.iter().map(|e| span.str(e.message)).collect()
+}
+
+fn say(what: &str) {
+    event(Level::Info, format_args!("{what}"));
+}
+
+/// Two futures polled by one task: each records on its own span, and
+/// neither hangs under the other.
+#[test]
+fn concurrent_futures_keep_to_their_own_span() {
+    let exporter = Exporter::install();
+    let request = Span::root("request", Level::Info);
+    let id = request.context().unwrap().span;
+    let query = |name: &'static str, n: u32| {
+        async move {
+            say(name);
+            turns(n).await;
+            say(name);
+        }
+        .instrument(Span::new(name, Level::Info))
+    };
+    drive(
+        async {
+            let mut a = std::pin::pin!(query("a", 1));
+            let mut b = std::pin::pin!(query("b", 3));
+            let (mut a_done, mut b_done) = (false, false);
+            poll_fn(|cx| {
+                a_done = a_done || a.as_mut().poll(cx).is_ready();
+                b_done = b_done || b.as_mut().poll(cx).is_ready();
+                say("request");
+                if a_done && b_done {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+        }
+        .instrument(request),
+        || assert_eq!(Context::current(), None),
+    );
+
+    let batch = exporter.try_next().unwrap();
+    for name in ["a", "b"] {
+        let span = named(&batch, name);
+        assert_eq!(span.parent, id);
+        assert_eq!(messages(span), [name, name]);
+    }
+    assert_eq!(messages(named(&batch, "request")), ["request"; 4]);
+    // Ended when its future did, not when it was dropped with the other's.
+    assert_eq!(batch.spans().next().unwrap().name, "a");
+}
+
+#[test]
+fn scopes_nest_and_unwind() {
+    let exporter = Exporter::install();
+    say("nowhere");
+    let outer = Span::new("outer", Level::Info);
+    outer.in_scope(|| {
+        let inner = Span::new("inner", Level::Info);
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            inner.in_scope(|| {
+                say("in");
+                std::panic::resume_unwind(Box::new(()));
+            })
+        }));
+        assert!(unwound.is_err());
+        drop(inner);
+        say("out");
+        attr("k", 1i64);
+    });
+    assert_eq!(Context::current(), None);
+    drop(outer);
+
+    let batch = exporter.try_next().unwrap();
+    let (outer, inner) = (named(&batch, "outer"), named(&batch, "inner"));
+    assert_eq!(messages(outer), ["out"]);
+    assert_eq!(messages(inner), ["in"]);
+    assert_eq!(outer.attributes.len(), 1);
+    assert_eq!(inner.parent, outer.id);
+}
+
+/// Records on the current span while being formatted into it, enough to
+/// move everything the outer event may point at.
+struct Chatty;
+
+impl fmt::Display for Chatty {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<")?;
+        for _ in 0..50 {
+            attr_str("from", "a display, at some length");
+            event_with(Level::Info, format_args!("{}", 7), &[("k", "v")]);
+        }
+        f.write_str(">")
+    }
+}
+
+#[test]
+fn a_display_may_record_on_the_span_it_is_written_to() {
+    let exporter = Exporter::install();
+    let span = Span::root("s", Level::Info);
+    span.in_scope(|| event_with(Level::Info, format_args!("{Chatty}"), &[("last", "one")]));
+    drop(span);
+
+    let batch = exporter.try_next().unwrap();
+    let span = named(&batch, "s");
+    assert_eq!((span.events.len(), span.attributes.len()), (51, 50));
+    let last = &span.events[50];
+    assert_eq!(span.str(last.message), "<>");
+    assert_eq!(span.event_attributes(last)[0].key, "last");
+    assert_eq!(span.str(span.events[0].message), "7");
+}
+
+#[test]
+fn a_display_that_fills_the_span_leaves_no_room_for_its_event() {
+    let span = Span::root("s", Level::Info);
+    // 50 events each time, then the one they come from.
+    span.in_scope(|| (0..3).for_each(|_| event(Level::Info, format_args!("{Chatty}"))));
+    span.recorder().unwrap().with(|d| {
+        assert_eq!(d.events.len(), MAX_EVENTS);
+        assert_eq!(d.dropped_events as usize, 3 * 51 - MAX_EVENTS);
+    });
+}
+
+/// Speaks when dropped.
+struct Last;
+
+impl Drop for Last {
+    fn drop(&mut self) {
+        say("dropped");
+    }
+}
+
+#[test]
+fn a_future_is_dropped_inside_its_span() {
+    let exporter = Exporter::install();
+    let held = |n| {
+        async move {
+            let _last = Last;
+            turns(n).await;
+        }
+        .instrument(Span::root("s", Level::Info))
+    };
+    // Cancelled half way, never polled, then run to its end.
+    let mut cancelled = Box::pin(held(1));
+    let mut cx = TaskContext::from_waker(Waker::noop());
+    assert!(cancelled.as_mut().poll(&mut cx).is_pending());
+    drop(cancelled);
+    drop(held(1));
+    drive(held(1), || ());
+
+    let batch = exporter.try_next().unwrap();
+    let said: Vec<_> = batch.spans().map(messages).collect();
+    assert_eq!(said, [vec!["dropped"], vec![], vec!["dropped"]]);
+    assert_eq!(Context::current(), None);
+}
+
+#[cfg(feature = "simulation")]
+#[test]
+fn a_task_hangs_its_spans_under_the_one_it_was_spawned_in() {
+    use crate::deterministic_testing::FakeRing;
+    use crate::runtime::RuntimeInner;
+
+    let (fake, _handle) = FakeRing::builder().virtual_time().build();
+    RuntimeInner::simulated(fake).block_on::<(), _>(
+        async {
+            let exporter = Exporter::install();
+            let request = Span::new("request", Level::Info);
+            let id = request.context().unwrap();
+            let (task, killed) = request.in_scope(|| {
+                let task = crate::spawn(async {
+                    say("between spans");
+                    crate::yield_now().await;
+                    let span = Span::new("task", Level::Info);
+                    crate::spawn(async {}.instrument(Span::under(
+                        span.context().unwrap(),
+                        "grandchild",
+                        Level::Info,
+                    )))
+                    .await;
+                });
+                let killed = crate::spawn(
+                    async {
+                        let _last = Last;
+                        std::future::pending::<()>().await;
+                    }
+                    .instrument(Span::new("killed", Level::Info)),
+                );
+                (task, killed)
+            });
+            // The parent ends first: its tasks only kept where it was.
+            drop(request);
+            task.await;
+            killed.kill();
+            crate::yield_now().await;
+            crate::yield_now().await;
+
+            let batch = exporter.try_next().unwrap();
+            assert!(batch.spans().all(|s| s.trace_id == id.trace_id));
+            assert_eq!(named(&batch, "task").parent, id.span);
+            assert_eq!(named(&batch, "grandchild").parent, named(&batch, "task").id);
+            assert_eq!(messages(named(&batch, "killed")), ["dropped"]);
+            assert!(named(&batch, "request").events.is_empty());
+            let [loose] = &batch.events().collect::<Vec<_>>()[..] else {
+                panic!("one loose event")
+            };
+            assert_eq!(loose.context, Some(id));
+            assert_eq!(loose.data.str(loose.event.message), "between spans");
+            assert_eq!(Context::current(), None);
+        },
+        |run| run(),
+    );
+}
+
+#[test]
+fn a_span_keeps_its_kind_status_and_links() {
+    let exporter = Exporter::install();
+    let remote: Context = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+        .parse()
+        .unwrap();
+    let span = Span::under(remote, "s", Level::Info);
+    span.set_kind(SpanKind::Server);
+    span.link(remote);
+    span.in_scope(|| set_error(format_args!("code {}", 7)));
+    drop(span);
+
+    let batch = exporter.try_next().unwrap();
+    let span = named(&batch, "s");
+    assert_eq!((span.trace_id, span.parent), (remote.trace_id, remote.span));
+    assert!(span.parent_is_remote);
+    assert_eq!(span.kind, SpanKind::Server);
+    assert_eq!(span.links, [remote]);
+    let Status::Error(message) = span.status else {
+        panic!("not an error")
+    };
+    assert_eq!(span.str(message), "code 7");
+    drop(batch);
+
+    // None of it stays for the next one.
+    let span = Span::root("next", Level::Info);
+    span.recorder().unwrap().with(|d| {
+        assert!(!d.parent_is_remote && d.links.is_empty());
+        assert_eq!(d.kind, SpanKind::Internal);
+        assert!(matches!(d.status, Status::Unset));
+    });
+}
+
+#[test]
+fn what_a_span_has_no_room_for_is_counted() {
+    let span = Span::root("s", Level::Info);
+    for i in 0..MAX_EVENTS + 5 {
+        span.attr("k", i as i64);
+        span.attr_str("k", "v");
+        span.event_with(Level::Info, format_args!("{i}"), &[("k", "v"); 10]);
+    }
+    span.recorder().unwrap().with(|d| {
+        assert_eq!((d.attributes.len(), d.events.len()), (128, 128));
+        assert_eq!(d.dropped_events, 5);
+        assert_eq!(d.event_attributes.len(), MAX_EVENT_ATTRIBUTES);
+        let recorded = 2 * (MAX_EVENTS + 5) + 10 * MAX_EVENTS;
+        let kept = MAX_ATTRIBUTES + MAX_EVENT_ATTRIBUTES;
+        assert_eq!(d.dropped_attributes as usize, recorded - kept);
+        assert!(d.event_attributes(d.events.last().unwrap()).is_empty());
+    });
+}
+
+#[test]
+fn a_collector_that_falls_behind_loses_the_newest_and_is_told() {
+    let exporter = Exporter::install();
+    let large = "x".repeat(MAX_TEXT);
+    let fit = MAX_WAITING / MAX_TEXT;
+    for _ in 0..fit + 10 {
+        Span::root("s", Level::Info).attr_str("k", &large);
+    }
+    say("too late");
+    let batch = exporter.try_next().unwrap();
+    let kept = batch.spans().count();
+    assert!(kept < fit && kept > fit / 2, "kept {kept}");
+    // The event is small enough to fit where a span did not.
+    let recorded = kept + batch.events().count() + batch.dropped() as usize;
+    assert_eq!(recorded, fit + 10 + 1);
+    drop(batch);
+
+    // Room again, and the count started over.
+    drop(Span::root("next", Level::Info));
+    let batch = exporter.try_next().unwrap();
+    assert_eq!((batch.spans().count(), batch.dropped()), (1, 0));
+}
+
+#[test]
+fn an_event_outside_any_span_is_exported_on_its_own() {
+    say("nobody listens");
+    let exporter = Exporter::install();
+    let who = String::from("disk");
+    event_with(Level::Error, format_args!("{who} full"), &[("path", "/")]);
+    drop(Span::root("s", Level::Info));
+
+    let batch = exporter.try_next().unwrap();
+    assert_eq!(batch.spans().count(), 1);
+    let events: Vec<_> = batch.events().collect();
+    let [
+        LooseEvent {
+            context: None,
+            event,
+            data,
+        },
+    ] = events[..]
+    else {
+        panic!("one event, of no trace")
+    };
+    assert_eq!(data.str(event.message), "disk full");
+    assert!(matches!(event.level, Level::Error));
+    assert_eq!(text(data, data.event_attributes(event)[0].value), "/");
+}
+
+#[test]
+fn a_context_crosses_as_a_traceparent() {
+    let context = Span::root("s", Level::Info).context().unwrap();
+    let read = context.to_string().parse();
+    assert_eq!(
+        read,
+        Ok(Context {
+            remote: true,
+            ..context
+        })
+    );
+
+    let (trace, span) = ("0af7651916cd43dd8448eb211c80319c", "b7ad6b7169203331");
+    let parse = |s: String| s.parse::<Context>();
+    assert!(parse(format!("00-{trace}-{span}-00")).is_ok());
+    assert!(parse(format!("01-{trace}-{span}-01-later")).is_ok());
+    for invalid in [
+        format!("00-{trace}-{span}-01-more"),
+        format!("ff-{trace}-{span}-01"),
+        format!("00-{trace}-{span}"),
+        format!("00-{}-{span}-01", "0".repeat(32)),
+        format!("00-{trace}-{}-01", "0".repeat(16)),
+        format!("00-{}-{span}-01", trace.to_uppercase()),
+        format!("00-+{}-{span}-01", &trace[1..]),
+        "00-+1-2".to_string(),
+        String::new(),
+    ] {
+        assert_eq!(parse(invalid.clone()), Err(InvalidTraceparent), "{invalid}");
+    }
+}
+
+#[cfg(feature = "simulation")]
+mod exporting {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    use super::super::worker::FLUSH_TIMEOUT;
+    use super::*;
+    use crate::deterministic_testing::FakeRing;
+    use crate::runtime::RuntimeInner;
+    use crate::runtime::time::Sleep;
+
+    fn simulated<F: Future>(root: F) -> F::Output {
+        let (fake, _handle) = FakeRing::builder().virtual_time().build();
+        RuntimeInner::simulated(fake).block_on::<(), _>(root, |run| run())
+    }
+
+    /// Takes `delay` per batch, and records spans of its own.
+    struct Names {
+        seen: Rc<RefCell<Vec<&'static str>>>,
+        delay: Duration,
+    }
+
+    impl Collector for Names {
+        async fn export(&mut self, batch: &Batch) {
+            say("the collector talks");
+            crate::spawn(async {
+                say("so does its task");
+                Span::new("export", Level::Info).in_scope(|| say("exported"));
+            })
+            .instrument(Span::new("batch", Level::Info))
+            .await;
+            assert_eq!(batch.events().count(), 0);
+            if !self.delay.is_zero() {
+                Sleep::during(self.delay).await;
+            }
+            self.seen.borrow_mut().extend(batch.spans().map(|s| s.name));
+        }
+    }
+
+    #[test]
+    fn the_last_spans_are_exported_and_the_collectors_own_are_not() {
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let names = Names {
+            seen: seen.clone(),
+            delay: Duration::from_millis(100),
+        };
+        let output = simulated(traced(names, async {
+            drop(Span::new("first", Level::Info));
+            Sleep::during(Duration::from_millis(50)).await;
+            // While the first batch is on its way.
+            drop(Span::new("second", Level::Info));
+            async {}.instrument(Span::new("last", Level::Info)).await;
+            7
+        }));
+        assert_eq!(output, 7);
+        assert_eq!(seen.take(), ["first", "second", "last"]);
+        WORKER.with_borrow(|w| assert!(!w.exporting && w.ended.is_empty()));
+    }
+
+    struct Stuck(Rc<Cell<bool>>);
+
+    impl Collector for Stuck {
+        async fn export(&mut self, _: &Batch) {
+            std::future::pending().await
+        }
+    }
+
+    impl Drop for Stuck {
+        fn drop(&mut self) {
+            self.0.set(true);
+        }
+    }
+
+    #[test]
+    fn a_stuck_collector_holds_the_end_for_five_seconds() {
+        let dropped = Rc::new(Cell::new(false));
+        // Twice: the first leaves the thread able to export again.
+        for _ in 0..2 {
+            dropped.set(false);
+            let waited = simulated(async {
+                let start = crate::runtime::now();
+                traced(Stuck(dropped.clone()), async {
+                    drop(Span::new("s", Level::Info));
+                })
+                .await;
+                crate::runtime::now().duration_since(start).unwrap()
+            });
+            assert!(waited >= FLUSH_TIMEOUT && waited < FLUSH_TIMEOUT * 2);
+            assert!(dropped.get());
+        }
+    }
+}
+
+#[cfg(not(miri))]
+mod cost;

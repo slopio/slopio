@@ -2,8 +2,6 @@ use std::{ptr::NonNull, task::Waker};
 
 use crate::runtime::TASK_LIST;
 use crate::task::inner_parts::Metadata;
-#[cfg(feature = "tracing")]
-use crate::tracing::swap_current_task_tracing;
 
 #[derive(Debug)]
 pub struct TypeAgnosticTask {
@@ -47,17 +45,13 @@ impl TypeAgnosticTask {
     }
 
     pub fn poll(self) {
-        let header = unsafe { &mut *self.ptr.as_ptr() };
+        // Copied out: the task may be freed by its own poll.
+        let (ptr, vtable) = (self.ptr, self.header().vtable);
+        let poll = move || unsafe { (vtable.poll)(ptr) };
         #[cfg(feature = "tracing")]
-        let prev = swap_current_task_tracing(&mut header.tracing);
-        #[cfg(feature = "tracing")]
-        crate::tracing::pooled::in_task(header.place, || unsafe { (header.vtable.poll)(self.ptr) });
+        crate::tracing::in_task(self.header().place, poll);
         #[cfg(not(feature = "tracing"))]
-        unsafe {
-            (header.vtable.poll)(self.ptr)
-        };
-        #[cfg(feature = "tracing")]
-        swap_current_task_tracing(prev);
+        poll();
     }
 
     ///# Safety

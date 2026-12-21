@@ -5,9 +5,9 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::tracing::collector::Collector;
-use crate::tracing::span::SpanWrapper;
-use crate::tracing::task::thread_id;
-use crate::tracing::types::{SpanKind, Status, Value};
+use crate::tracing::{
+    Batch, Event, KeyValue, LooseEvent, SpanData, SpanId, SpanKind, Status, Value, thread_id,
+};
 
 // ─── Config ───────────────────────────────────────────────────────────────────
 
@@ -55,7 +55,7 @@ fn local_debug_config() -> &'static LocalDebugConfig {
 
 // ─── Collector ────────────────────────────────────────────────────────────────
 
-/// Writes spans as JSONL to per-worker files under [`LocalDebugConfig::dir`].
+/// Writes spans, and events outside any, as JSONL to per-worker files under [`LocalDebugConfig::dir`].
 /// One file per worker thread, rotated by size or elapsed time. Older files
 /// are pruned to stay under [`LocalDebugConfig::per_worker_size_cap`].
 ///
@@ -92,7 +92,7 @@ impl Default for LocalDebugCollector {
 }
 
 impl Collector for LocalDebugCollector {
-    async fn process(&mut self, batch: Vec<SpanWrapper>) {
+    async fn export(&mut self, batch: &Batch) {
         if self.needs_rotation() {
             self.rotate();
         }
@@ -101,8 +101,14 @@ impl Collector for LocalDebugCollector {
         }
 
         self.encode_buf.clear();
-        for span in &batch {
-            encode_jsonl(&mut self.encode_buf, span);
+        for span in batch.spans() {
+            encode_span(&mut self.encode_buf, span);
+        }
+        for event in batch.events() {
+            encode_loose(&mut self.encode_buf, &event);
+        }
+        if batch.dropped() > 0 {
+            let _ = writeln!(self.encode_buf, r#"{{"lost":{}}}"#, batch.dropped());
         }
         if self.encode_buf.is_empty() {
             return;
@@ -197,83 +203,114 @@ impl LocalDebugCollector {
 
 // ─── JSONL encoding ───────────────────────────────────────────────────────────
 
-fn encode_jsonl(out: &mut Vec<u8>, span: &SpanWrapper) {
-    let trace_id = u128::from_be_bytes(span.data.trace_id.to_bytes());
-    let span_id = u64::from_be_bytes(span.data.span_id.to_bytes());
-    let parent_id = u64::from_be_bytes(span.data.parent_span_id.to_bytes());
-    let start_ns = span
-        .data
-        .start_time
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let end_ns = span
-        .data
-        .end_time
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-
-    out.push(b'{');
+fn encode_span(out: &mut Vec<u8>, span: &SpanData) {
+    let trace_id = u128::from_be_bytes(span.trace_id.to_bytes());
     let _ = write!(
         out,
-        r#""trace_id":"{:032x}","span_id":"{:016x}""#,
-        trace_id, span_id
+        r#"{{"trace_id":"{trace_id:032x}","span_id":"{}""#,
+        hex(span.id)
     );
-    if parent_id != 0 {
-        let _ = write!(out, r#","parent_span_id":"{:016x}""#, parent_id);
+    if span.parent != SpanId::INVALID {
+        let _ = write!(out, r#","parent_span_id":"{}""#, hex(span.parent));
     }
-    out.extend_from_slice(br#","name":""#);
-    write_escaped(out, span.data.name.as_bytes());
-    out.push(b'"');
-    let _ = write!(out, r#","kind":"{}""#, span_kind_str(span.data.span_kind));
-    let _ = write!(out, r#","start_unix_nano":{}"#, start_ns);
-    let _ = write!(out, r#","end_unix_nano":{}"#, end_ns);
-
-    match span.data.status {
+    write_text(out, "name", span.name);
+    write_text(out, "level", span.level.as_str());
+    write_text(out, "kind", span_kind_str(span.kind));
+    let _ = write!(
+        out,
+        r#","start_unix_nano":{},"end_unix_nano":{}"#,
+        nanos(span.start),
+        nanos(span.end)
+    );
+    match span.status {
         Status::Unset => {}
-        Status::Ok => out.extend_from_slice(br#","status":"OK""#),
-        Status::Error(msg) => {
-            out.extend_from_slice(br#","status":"ERROR","status_message":""#);
-            write_escaped(out, msg.as_bytes());
-            out.push(b'"');
+        Status::Ok => write_text(out, "status", "OK"),
+        Status::Error(message) => {
+            write_text(out, "status", "ERROR");
+            write_text(out, "status_message", span.str(message));
         }
     }
-
-    if !span.data.attributes.is_empty() {
-        out.extend_from_slice(br#","attributes":["#);
-        for (i, kv) in span.data.attributes.iter().enumerate() {
-            if i > 0 {
-                out.push(b',');
-            }
-            out.extend_from_slice(br#"{"key":""#);
-            write_escaped(out, kv.key.as_bytes());
-            out.extend_from_slice(br#"","value":"#);
-            write_value(out, kv.value);
-            out.push(b'}');
+    write_attributes(out, span, &span.attributes);
+    write_list(out, "events", &span.events, |out, event| {
+        out.push(b'{');
+        encode_event(out, span, event);
+        out.push(b'}');
+    });
+    write_list(out, "links", &span.links, |out, link| {
+        let _ = write!(out, r#""{link}""#);
+    });
+    for (what, n) in [
+        ("dropped_attributes", span.dropped_attributes),
+        ("dropped_events", span.dropped_events),
+        ("dropped_links", span.dropped_links),
+    ] {
+        if n > 0 {
+            let _ = write!(out, r#","{what}":{n}"#);
         }
-        out.push(b']');
     }
+    out.extend_from_slice(b"}\n");
+}
 
-    if !span.data.events.events.is_empty() {
-        out.extend_from_slice(br#","events":["#);
-        for (i, ev) in span.data.events.events.iter().enumerate() {
-            if i > 0 {
-                out.push(b',');
-            }
-            out.extend_from_slice(br#"{"name":""#);
-            write_escaped(out, ev.name.as_bytes());
-            out.push(b'"');
-            if let Ok(d) = ev.timestamp.duration_since(UNIX_EPOCH) {
-                let _ = write!(out, r#","time_unix_nano":{}"#, d.as_nanos());
-            }
-            out.push(b'}');
+fn encode_loose(out: &mut Vec<u8>, loose: &LooseEvent<'_>) {
+    out.push(b'{');
+    encode_event(out, loose.data, loose.event);
+    if let Some(context) = loose.context {
+        let trace_id = u128::from_be_bytes(context.trace_id.to_bytes());
+        let _ = write!(
+            out,
+            r#","trace_id":"{trace_id:032x}","parent_span_id":"{}""#,
+            hex(context.span)
+        );
+    }
+    out.extend_from_slice(b"}\n");
+}
+
+/// The fields of an event, without the braces.
+fn encode_event(out: &mut Vec<u8>, span: &SpanData, event: &Event) {
+    let _ = write!(out, r#""time_unix_nano":{}"#, nanos(event.time));
+    write_text(out, "message", span.str(event.message));
+    write_text(out, "level", event.level.as_str());
+    write_attributes(out, span, span.event_attributes(event));
+}
+
+fn write_attributes(out: &mut Vec<u8>, span: &SpanData, attributes: &[KeyValue]) {
+    write_list(out, "attributes", attributes, |out, kv| {
+        out.extend_from_slice(br#"{"key":""#);
+        write_escaped(out, kv.key.as_bytes());
+        out.extend_from_slice(br#"","value":"#);
+        write_value(out, span, kv.value);
+        out.push(b'}');
+    });
+}
+
+/// `,"key":[...]`, nothing if `items` is empty.
+fn write_list<T>(out: &mut Vec<u8>, key: &str, items: &[T], write: impl Fn(&mut Vec<u8>, &T)) {
+    if items.is_empty() {
+        return;
+    }
+    let _ = write!(out, r#","{key}":["#);
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
         }
-        out.push(b']');
+        write(out, item);
     }
+    out.push(b']');
+}
 
-    out.push(b'}');
-    out.push(b'\n');
+/// `,"key":"text"`.
+fn write_text(out: &mut Vec<u8>, key: &str, text: &str) {
+    let _ = write!(out, r#","{key}":""#);
+    write_escaped(out, text.as_bytes());
+    out.push(b'"');
+}
+
+fn hex(id: SpanId) -> String {
+    format!("{:016x}", u64::from_be_bytes(id.to_bytes()))
+}
+
+fn nanos(time: SystemTime) -> u128 {
+    time.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos())
 }
 
 fn span_kind_str(kind: SpanKind) -> &'static str {
@@ -286,7 +323,7 @@ fn span_kind_str(kind: SpanKind) -> &'static str {
     }
 }
 
-fn write_value(out: &mut Vec<u8>, v: Value) {
+fn write_value(out: &mut Vec<u8>, span: &SpanData, v: Value) {
     match v {
         Value::Bool(b) => {
             let _ = write!(out, "{}", b);
@@ -294,12 +331,14 @@ fn write_value(out: &mut Vec<u8>, v: Value) {
         Value::I64(i) => {
             let _ = write!(out, "{}", i);
         }
+        // JSON has neither NaN nor infinities.
+        Value::F64(f) if !f.is_finite() => out.extend_from_slice(b"null"),
         Value::F64(f) => {
             let _ = write!(out, "{}", f);
         }
         Value::Str(s) => {
             out.push(b'"');
-            write_escaped(out, s.as_bytes());
+            write_escaped(out, span.str(s).as_bytes());
             out.push(b'"');
         }
     }
@@ -318,5 +357,45 @@ fn write_escaped(out: &mut Vec<u8>, s: &[u8]) {
             }
             _ => out.push(b),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tracing::{Exporter, Level, Span};
+
+    #[test]
+    fn a_span_and_a_loose_event_as_json_lines() {
+        let exporter = Exporter::install();
+        let span = Span::root("load", Level::Info);
+        span.attr("ratio", f64::NAN);
+        span.event_with(
+            Level::Error,
+            format_args!("disk \"{}\"", "a"),
+            &[("k", "v")],
+        );
+        drop(span);
+        crate::tracing::event(Level::Warn, format_args!("alone"));
+        let batch = exporter.try_next().unwrap();
+
+        let mut out = Vec::new();
+        encode_span(&mut out, batch.spans().next().unwrap());
+        let line = String::from_utf8(out).unwrap();
+        for part in [
+            r#""name":"load","level":"INFO","kind":"Internal""#,
+            r#""attributes":[{"key":"ratio","value":null}]"#,
+            r#""message":"disk \"a\"","level":"ERROR","attributes":[{"key":"k","value":"v"}]}]}"#,
+        ] {
+            assert!(line.contains(part), "{part} not in {line}");
+        }
+
+        let mut out = Vec::new();
+        encode_loose(&mut out, &batch.events().next().unwrap());
+        let line = String::from_utf8(out).unwrap();
+        assert!(
+            line.ends_with(",\"message\":\"alone\",\"level\":\"WARN\"}\n"),
+            "{line}"
+        );
     }
 }
