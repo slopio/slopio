@@ -16,12 +16,35 @@ use libmimalloc_sys as mi;
 
 pub(crate) struct Mimalloc;
 
+/// Allocations and reallocations made by this thread, for tests that pin how
+/// many something makes.
+#[cfg(test)]
+pub(crate) mod count {
+    use std::cell::Cell;
+
+    thread_local!(static COUNT: Cell<(u64, u64)> = const { Cell::new((0, 0)) });
+
+    pub(super) fn add(bytes: usize) {
+        COUNT.with(|c| {
+            let (calls, total) = c.get();
+            c.set((calls + 1, total + bytes as u64));
+        });
+    }
+
+    /// Calls made and bytes asked for so far.
+    pub(crate) fn get() -> (u64, u64) {
+        COUNT.with(Cell::get)
+    }
+}
+
 /// What every block is aligned to.
 const WORD: usize = size_of::<usize>();
 
 unsafe impl GlobalAlloc for Mimalloc {
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        #[cfg(test)]
+        count::add(layout.size());
         let p = match layout.align() {
             align if align <= WORD => unsafe { mi::mi_malloc(layout.size()) },
             align => unsafe { mi::mi_malloc_aligned(layout.size(), align) },
@@ -31,6 +54,8 @@ unsafe impl GlobalAlloc for Mimalloc {
 
     #[inline]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        #[cfg(test)]
+        count::add(layout.size());
         let p = match layout.align() {
             align if align <= WORD => unsafe { mi::mi_zalloc(layout.size()) },
             align => unsafe { mi::mi_zalloc_aligned(layout.size(), align) },
@@ -45,6 +70,8 @@ unsafe impl GlobalAlloc for Mimalloc {
 
     #[inline]
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        #[cfg(test)]
+        count::add(new_size);
         let p = match layout.align() {
             align if align <= WORD => unsafe { mi::mi_realloc(ptr.cast(), new_size) },
             align => unsafe { mi::mi_realloc_aligned(ptr.cast(), new_size, align) },

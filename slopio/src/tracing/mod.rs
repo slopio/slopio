@@ -5,6 +5,7 @@ pub mod collector;
 #[macro_use]
 mod macros;
 mod opentelemetry;
+pub mod pooled;
 mod propagation;
 mod span;
 mod task;
