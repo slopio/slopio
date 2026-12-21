@@ -175,18 +175,24 @@ impl TimeDriver {
     /// so everything armed and everything fired reads the same clock — which is
     /// what the deadline rings assume.
     pub fn tick(&self) {
-        let wheel = unsafe { &mut *self.wheel.get() };
         let instant = self.clock.now();
         self.last_now.set(instant);
-        wheel.tick_at(instant);
-        let now = wheel.ticks();
+        let now = self.advance_stores(instant);
         if now - self.anchor_tick.get() >= REANCHOR_TICKS {
             self.anchor.set((instant, self.clock.now_wall()));
             self.anchor_tick.set(now);
         }
+    }
 
+    /// Bring every store to `instant`, firing what is due, and return the
+    /// wheel's tick there.
+    fn advance_stores(&self, instant: Instant) -> u64 {
+        let wheel = unsafe { &mut *self.wheel.get() };
+        wheel.tick_at(instant);
+        let now = wheel.ticks();
         let fixed_5s = unsafe { &mut *self.fixed_5s.get() };
         fixed_5s.tick(now);
+        now
     }
 
     /// A driver on a clock a simulation advances rather than the OS.
@@ -201,12 +207,14 @@ impl TimeDriver {
     ///
     /// Fixed durations are matched before the wheel's range, not after: a fixed
     /// value that happens to fit the wheel must still go to its own store.
+    ///
+    /// The stores count from their last tick, which is as old as the current
+    /// pass: they are advanced first, or the CPU time the pass already used
+    /// would come off the sleep. [`now`](Self::now) does not move.
     fn arm(&self, duration: Duration, waker: &Waker) -> Armed {
+        let now = self.advance_stores(self.clock.now());
         match duration {
             FIXED_5S => {
-                // Armed off the wheel's tick counter, which is also what
-                // `tick` drives this store with.
-                let now = unsafe { &*self.wheel.get() }.ticks();
                 let fixed_5s = unsafe { &mut *self.fixed_5s.get() };
                 Armed::Fixed5s(fixed_5s.push(waker.clone(), now))
             }

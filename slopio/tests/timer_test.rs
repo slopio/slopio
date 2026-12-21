@@ -410,3 +410,46 @@ fn now_tracks_the_system_wall_clock() {
         }
     });
 }
+
+/// Block the thread for `busy` ms, then time a sleep of `ms` armed in the same
+/// pass, while another task keeps the loop turning: an idle loop would sleep
+/// the whole duration in the kernel and hide a deadline set too early.
+fn sleep_after_busy_pass(busy: u64, ms: u64) -> Duration {
+    main_thread(async move {
+        let _other = spawn(async {
+            for _ in 0..3 {
+                slopio::yield_now().await;
+            }
+        });
+        spawn(async move {
+            std::thread::sleep(Duration::from_millis(busy));
+            let start = Instant::now();
+            Sleep::during(Duration::from_millis(ms)).await;
+            start.elapsed()
+        })
+        .await
+    })
+}
+
+/// CPU time used in a pass before a sleep is armed must not come off the sleep.
+#[test]
+fn a_sleep_armed_late_in_a_pass_lasts_its_duration() {
+    // The wheel may fire up to two ticks early, whatever the pass did.
+    for (busy, ms) in [(50, 100), (200, 100), (300, 1_000)] {
+        let slept = sleep_after_busy_pass(busy, ms);
+        assert!(
+            slept >= Duration::from_millis(ms - 20),
+            "{ms}ms sleep after {busy}ms of work lasted {slept:?}"
+        );
+    }
+}
+
+/// Same for the five-second store, which the wheel's tick counter drives.
+#[test]
+fn a_five_second_sleep_armed_late_in_a_pass_lasts_its_duration() {
+    let slept = sleep_after_busy_pass(300, 5_000);
+    assert!(
+        slept >= Duration::from_millis(4_990),
+        "5s sleep after 300ms of work lasted {slept:?}"
+    );
+}
