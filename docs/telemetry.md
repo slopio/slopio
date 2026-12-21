@@ -44,7 +44,7 @@ slopio::span!(Level::Debug, "parse").in_scope(|| parse(bytes));
 
 `Span::new` opens under the current span, or starts a trace; `Span::root` always starts one; `Span::under` hangs it under a `Context` you hold. Two futures polled by one task, each in its span, keep to their own. A task hangs its spans under the one it was spawned in, even once that one has ended.
 
-Log with `info!`, `warn!`, `error!`, `debug!` and `trace!`. The event lands on the current span. Without one it is exported on its own, with the trace its task was spawned in. On the current span too: `tracing::attr`, `attr_str`, `event_with`, `set_ok` and `set_error`; the same are methods of `Span`, with `set_kind` and `link`.
+An attribute set twice keeps the last value. Log with `info!`, `warn!`, `error!`, `debug!` and `trace!`. The event lands on the current span. Without one it is exported on its own, with the trace its task was spawned in. On the current span too: `tracing::attr`, `attr_str`, `event_with`, `set_ok` and `set_error`; the same are methods of `Span`, with `set_kind` and `link`.
 
 ## Propagation
 

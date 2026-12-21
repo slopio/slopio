@@ -81,12 +81,22 @@ impl Recorder {
     }
 
     fn attr(self, key: &'static str, value: Value) {
+        self.set(key, |_| value);
+    }
+
+    /// `value` is only asked for if there is room for it.
+    fn set(self, key: &'static str, value: impl FnOnce(&mut SpanData) -> Value) {
         self.with(|d| {
-            if d.attributes.len() == MAX_ATTRIBUTES {
+            let set = d.attributes.iter().position(|kv| kv.key == key);
+            if set.is_none() && d.attributes.len() == MAX_ATTRIBUTES {
                 d.dropped_attributes += 1;
                 return;
             }
-            d.attributes.push(KeyValue { key, value });
+            let value = value(d);
+            match set {
+                Some(i) => d.attributes[i].value = value,
+                None => d.attributes.push(KeyValue { key, value }),
+            }
         });
     }
 
@@ -113,14 +123,7 @@ impl Recorder {
     }
 
     fn attr_str(self, key: &'static str, value: &str) {
-        self.with(|d| {
-            if d.attributes.len() == MAX_ATTRIBUTES {
-                d.dropped_attributes += 1;
-                return;
-            }
-            let value = Value::Str(d.copy(value));
-            d.attributes.push(KeyValue { key, value });
-        });
+        self.set(key, |d| Value::Str(d.copy(value)));
     }
 
     /// Counts the event as dropped if there is none.

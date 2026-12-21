@@ -222,8 +222,8 @@ struct Chatty;
 impl fmt::Display for Chatty {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("<")?;
-        for _ in 0..50 {
-            attr_str("from", "a display, at some length");
+        for key in keys(50) {
+            attr_str(key, "a display, at some length");
             event_with(Level::Info, format_args!("{}", 7), &[("k", "v")]);
         }
         f.write_str(">")
@@ -380,12 +380,37 @@ fn a_span_keeps_its_kind_status_and_links() {
     });
 }
 
+/// `n` distinct keys, slices of one text.
+fn keys(n: usize) -> impl Iterator<Item = &'static str> {
+    static TEXT: &str = match std::str::from_utf8(&[b'k'; 512]) {
+        Ok(text) => text,
+        Err(_) => unreachable!(),
+    };
+    (1..=n).map(|len| &TEXT[..len])
+}
+
+/// OTLP takes a key once.
+#[test]
+fn an_attribute_set_again_is_replaced_even_in_a_full_span() {
+    let span = Span::root("s", Level::Info);
+    keys(MAX_ATTRIBUTES).for_each(|key| span.attr(key, 1i64));
+    span.attr_str("k", &String::from("again"));
+    span.recorder().unwrap().with(|d| {
+        assert_eq!((d.attributes.len(), d.dropped_attributes), (128, 0));
+        let Value::Str(text) = d.attributes[0].value else {
+            panic!("not replaced")
+        };
+        assert_eq!(d.str(text), "again");
+    });
+}
+
 #[test]
 fn what_a_span_has_no_room_for_is_counted() {
     let span = Span::root("s", Level::Info);
+    let mut keys = keys(2 * (MAX_EVENTS + 5));
     for i in 0..MAX_EVENTS + 5 {
-        span.attr("k", i as i64);
-        span.attr_str("k", "v");
+        span.attr(keys.next().unwrap(), i as i64);
+        span.attr_str(keys.next().unwrap(), "v");
         span.event_with(Level::Info, format_args!("{i}"), &[("k", "v"); 10]);
     }
     span.recorder().unwrap().with(|d| {

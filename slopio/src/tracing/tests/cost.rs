@@ -40,8 +40,12 @@ fn dynamic() {
 
 fn large() {
     Span::new("s", Level::Error).in_scope(|| {
-        for _ in 0..10 {
-            attr_str("k", "a value");
+        const KEYS: [&str; 10] = [
+            "method", "route", "path", "version", "agent", "client", "size", "status", "user",
+            "region",
+        ];
+        for key in KEYS {
+            attr_str(key, "a value");
         }
         for _ in 0..6 {
             event_with(Level::Error, format_args!("evt"), &[("a", "b")]);
