@@ -21,6 +21,9 @@ pub struct Metadata {
     vtable: &'static Vtable,
     #[cfg(feature = "tracing")]
     pub(crate) tracing: TaskTelemetry,
+    /// Where the task was spawned, for `tracing::pooled`.
+    #[cfg(feature = "tracing")]
+    context: Option<crate::tracing::pooled::Context>,
 }
 
 enum State<T: Future> {

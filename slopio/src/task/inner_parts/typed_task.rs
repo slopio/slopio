@@ -160,6 +160,8 @@ impl<F: Future> TypedTask<F> {
                     Some(trace_id) => TaskTelemetry::with_trace_id(trace_id),
                     None => TaskTelemetry::default(),
                 },
+                #[cfg(feature = "tracing")]
+                context: crate::tracing::pooled::Context::current(),
             },
             data: Data {
                 state: State::Running(future),

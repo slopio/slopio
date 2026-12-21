@@ -9,20 +9,41 @@
 //! capacity for the next, so a warm worker opens and exports spans without
 //! allocating.
 //!
-//! Not here yet: a current span, nesting across tasks, a bounded queue.
+//! The current span is the one whose [`in_scope`](Span::in_scope) or
+//! [`Instrumented`] poll is running. There is no guard to hold: a leaked one
+//! would leave the thread pointing at a freed span, and one held across an
+//! await would claim what other futures record.
+//!
+//! # Safety
+//!
+//! A [`Span`] owns its data through a raw pointer, which the thread's current
+//! context copies. Two rules make every dereference sound:
+//!
+//! - The context points at a span only while a borrow of it, or the future
+//!   owning it, is on the stack. Scopes nest strictly, so the pointer each one
+//!   puts back is alive too.
+//! - A reference to the data never leaves this module while the span is open,
+//!   and no code of the caller's runs while one exists: a `Display` may well
+//!   record an event of its own. So text is formatted through [`UpTo`], which
+//!   takes a reference for each piece only.
+//!
+//! Not here yet: events outside a span, a bounded queue.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_op_in_unsafe_fn)]
 // Boxed so that a span moves as one pointer, from open to export to pool.
 #![allow(clippy::vec_box)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fmt::{self, Write};
 use std::future::poll_fn;
 use std::marker::PhantomData;
 use std::ops::Range;
-use std::task::{Poll, Waker};
+use std::pin::Pin;
+use std::ptr::NonNull;
+use std::task::{Context as TaskContext, Poll, Waker, ready};
 use std::time::SystemTime;
 
+use pin_project::{pin_project, pinned_drop};
 use rand::Rng;
 
 use crate::runtime::TIME_DRIVER;
@@ -161,30 +182,6 @@ impl SpanData {
         }
     }
 
-    fn write(&mut self, args: fmt::Arguments<'_>) -> Str {
-        // A constant has nothing to format, so nothing to copy.
-        if let Some(s) = args.as_str() {
-            return Str::Static(s);
-        }
-        let start = self.text.len();
-        // Fails once the text is full, which cuts it.
-        let _ = UpTo(&mut self.text).write_fmt(args);
-        self.since(start)
-    }
-
-    fn copy(&mut self, s: &str) -> Str {
-        let start = self.text.len();
-        let _ = UpTo(&mut self.text).write_str(s);
-        self.since(start)
-    }
-
-    fn since(&self, start: usize) -> Str {
-        Str::Dynamic {
-            start: start as u32,
-            len: (self.text.len() - start) as u32,
-        }
-    }
-
     fn clear(&mut self) {
         clear(&mut self.attributes, KEPT_ATTRIBUTES);
         clear(&mut self.events, KEPT_EVENTS);
@@ -199,13 +196,66 @@ fn clear<T>(list: &mut Vec<T>, kept: usize) {
     list.shrink_to(kept);
 }
 
-/// Appends up to [`MAX_TEXT`], cutting on a character boundary.
-struct UpTo<'a>(&'a mut String);
+/// Where a span opened now would hang: in which trace, under which span.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Context {
+    pub trace_id: TraceId,
+    pub span: SpanId,
+}
 
-impl fmt::Write for UpTo<'_> {
+impl Context {
+    /// That of the current span; in a task with none open, that of the span
+    /// the task was spawned under.
+    pub fn current() -> Option<Self> {
+        SCOPE.get().context
+    }
+}
+
+/// What the thread is running for.
+#[derive(Clone, Copy)]
+struct Scope {
+    span: Option<NonNull<SpanData>>,
+    context: Option<Context>,
+}
+
+thread_local!(static SCOPE: Cell<Scope> = const { Cell::new(Scope { span: None, context: None }) });
+
+/// Puts back the scope it replaced, on unwind too. Never handed out.
+struct Restore(Scope);
+
+impl Restore {
+    fn after(scope: Scope) -> Self {
+        Self(SCOPE.replace(scope))
+    }
+}
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        SCOPE.set(self.0);
+    }
+}
+
+/// Run `f` as a task spawned under `context`: no span is current yet, and the
+/// ones it opens hang there.
+pub(crate) fn in_task<R>(context: Option<Context>, f: impl FnOnce() -> R) -> R {
+    let _restore = Restore::after(Scope {
+        span: None,
+        context,
+    });
+    f()
+}
+
+/// Appends to the text of an open span, up to [`MAX_TEXT`], cutting on a
+/// character boundary.
+struct UpTo(NonNull<SpanData>);
+
+impl fmt::Write for UpTo {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        let room = MAX_TEXT - self.0.len();
-        self.0.push_str(&s[..s.floor_char_boundary(room)]);
+        // SAFETY: the span is open, see `Recorder`; `s` is the caller's and
+        // cannot point into it, and nothing else runs until this returns.
+        let text = unsafe { &mut (*self.0.as_ptr()).text };
+        let room = MAX_TEXT - text.len();
+        text.push_str(&s[..s.floor_char_boundary(room)]);
         if s.len() > room {
             Err(fmt::Error)
         } else {
@@ -214,26 +264,106 @@ impl fmt::Write for UpTo<'_> {
     }
 }
 
+/// Records into an open span, whoever holds it.
+#[derive(Clone, Copy)]
+struct Recorder(NonNull<SpanData>);
+
+impl Recorder {
+    /// # Safety
+    /// The span stays open for as long as the recorder is used.
+    unsafe fn new(data: NonNull<SpanData>) -> Self {
+        Self(data)
+    }
+
+    /// `f` must not run code of the caller's.
+    #[inline]
+    fn with<R>(self, f: impl FnOnce(&mut SpanData) -> R) -> R {
+        // SAFETY: open, by `new`; the only reference, as none outlives a call
+        // of this and `f` makes no other.
+        f(unsafe { &mut *self.0.as_ptr() })
+    }
+
+    /// An event recorded by a `Display` of `args` leaves its text in the middle
+    /// of this one's.
+    fn write(self, args: fmt::Arguments<'_>) -> Str {
+        // A constant has nothing to format, so nothing to copy.
+        if let Some(s) = args.as_str() {
+            return Str::Static(s);
+        }
+        let start = self.with(|d| d.text.len());
+        // Fails once the text is full, which cuts it.
+        let _ = UpTo(self.0).write_fmt(args);
+        self.since(start)
+    }
+
+    fn copy(self, s: &str) -> Str {
+        let start = self.with(|d| d.text.len());
+        let _ = UpTo(self.0).write_str(s);
+        self.since(start)
+    }
+
+    fn since(self, start: usize) -> Str {
+        Str::Dynamic {
+            start: start as u32,
+            len: (self.with(|d| d.text.len()) - start) as u32,
+        }
+    }
+
+    fn attr(self, key: &'static str, value: Value) {
+        self.with(|d| d.attributes.push(KeyValue { key, value }));
+    }
+
+    fn attr_str(self, key: &'static str, value: &str) {
+        self.attr(key, Value::Str(self.copy(value)));
+    }
+
+    fn event(self, level: Level, message: fmt::Arguments<'_>, attributes: &[(&'static str, &str)]) {
+        let message = self.write(message);
+        let time = now();
+        // Nothing of the caller's from here on, so the attributes stay together.
+        let start = self.with(|d| d.event_attributes.len()) as u32;
+        for &(key, value) in attributes {
+            let value = Value::Str(self.copy(value));
+            self.with(|d| d.event_attributes.push(KeyValue { key, value }));
+        }
+        self.with(|d| {
+            d.events.push(Event {
+                message,
+                level,
+                time,
+                attributes: start..d.event_attributes.len() as u32,
+            });
+        });
+    }
+}
+
 /// An open span; dropping it ends it and hands it to the worker's exporter.
 ///
 /// Stays on its thread, whose pool it came from.
 #[derive(Debug)]
 pub struct Span {
-    // Taken by `drop` only.
-    data: Option<Box<SpanData>>,
-    _not_send: PhantomData<*const ()>,
+    /// From `Box::into_raw`, owned.
+    data: NonNull<SpanData>,
 }
 
 impl Span {
+    /// A span under the current one, or the first of a new trace.
+    pub fn new(name: &'static str, level: Level) -> Self {
+        match Context::current() {
+            Some(parent) => Self::under(parent, name, level),
+            None => Self::root(name, level),
+        }
+    }
+
     /// The first span of a new trace.
     pub fn root(name: &'static str, level: Level) -> Self {
         let trace_id = rand::thread_rng().r#gen::<u128>().into();
         Self::open(name, level, trace_id, SpanId::INVALID)
     }
 
-    /// A span under this one, in the same trace.
-    pub fn child(&self, name: &'static str, level: Level) -> Self {
-        Self::open(name, level, self.data().trace_id, self.data().id)
+    /// A span under `parent`, which may be another task's, or a remote one.
+    pub fn under(parent: Context, name: &'static str, level: Level) -> Self {
+        Self::open(name, level, parent.trace_id, parent.span)
     }
 
     fn open(name: &'static str, level: Level, trace_id: TraceId, parent: SpanId) -> Self {
@@ -247,70 +377,153 @@ impl Span {
         data.level = level;
         data.start = now();
         Self {
-            data: Some(data),
-            _not_send: PhantomData,
+            // `Box::into_non_null` is unstable; a box is never null.
+            data: NonNull::from(Box::leak(data)),
         }
     }
 
-    pub fn data(&self) -> &SpanData {
-        self.data.as_ref().expect("open until dropped")
+    pub fn context(&self) -> Context {
+        self.recorder().with(|d| Context {
+            trace_id: d.trace_id,
+            span: d.id,
+        })
     }
 
-    fn data_mut(&mut self) -> &mut SpanData {
-        self.data.as_mut().expect("open until dropped")
+    /// Run `f` with this span current.
+    pub fn in_scope<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _restore = Restore::after(Scope {
+            span: Some(self.data),
+            context: Some(self.context()),
+        });
+        f()
     }
 
-    pub fn attr(&mut self, key: &'static str, value: impl Into<Value>) {
-        let value = value.into();
-        self.data_mut().attributes.push(KeyValue { key, value });
+    pub fn attr(&self, key: &'static str, value: impl Into<Value>) {
+        self.recorder().attr(key, value.into());
     }
 
     /// Like [`attr`](Self::attr), copying `value` into the span.
-    pub fn attr_str(&mut self, key: &'static str, value: &str) {
-        let value = Value::Str(self.data_mut().copy(value));
-        self.data_mut().attributes.push(KeyValue { key, value });
+    pub fn attr_str(&self, key: &'static str, value: &str) {
+        self.recorder().attr_str(key, value);
     }
 
     /// Record an event; `format_args!` writes straight into the span.
-    pub fn event(&mut self, level: Level, message: fmt::Arguments<'_>) {
-        self.event_with(level, message, &[]);
+    pub fn event(&self, level: Level, message: fmt::Arguments<'_>) {
+        self.recorder().event(level, message, &[]);
     }
 
     /// Like [`event`](Self::event), with attributes, their text copied.
     pub fn event_with(
-        &mut self,
+        &self,
         level: Level,
         message: fmt::Arguments<'_>,
         attributes: &[(&'static str, &str)],
     ) {
-        let data = self.data_mut();
-        let message = data.write(message);
-        let start = data.event_attributes.len() as u32;
-        for &(key, value) in attributes {
-            let value = Value::Str(data.copy(value));
-            data.event_attributes.push(KeyValue { key, value });
-        }
-        let end = data.event_attributes.len() as u32;
-        data.events.push(Event {
-            message,
-            level,
-            time: now(),
-            attributes: start..end,
-        });
+        self.recorder().event(level, message, attributes);
+    }
+
+    fn recorder(&self) -> Recorder {
+        // SAFETY: open until dropped, and every use is within a borrow of it.
+        unsafe { Recorder::new(self.data) }
     }
 }
 
 impl Drop for Span {
     fn drop(&mut self) {
-        let Some(mut data) = self.data.take() else {
-            return;
-        };
+        // SAFETY: from a box in `open`, given back here only. No scope points
+        // at it any more: each one borrows the span, or owns it.
+        let mut data = unsafe { Box::from_raw(self.data.as_ptr()) };
         data.end = now();
         // The thread may be exiting, its worker gone: the span goes with it.
         let waker = WORKER.try_with(|w| w.borrow_mut().close(data));
         // Woken outside the borrow: a waker may run anything.
         if let Ok(Some(waker)) = waker {
             waker.wake();
+        }
+    }
+}
+
+fn current() -> Option<Recorder> {
+    // SAFETY: the scope that set it is on the stack below the caller, who uses
+    // the recorder before returning to it.
+    SCOPE.get().span.map(|data| unsafe { Recorder::new(data) })
+}
+
+/// Record an event on the current span; nothing without one.
+pub fn event(level: Level, message: fmt::Arguments<'_>) {
+    event_with(level, message, &[]);
+}
+
+/// Like [`event`], with attributes, their text copied.
+pub fn event_with(level: Level, message: fmt::Arguments<'_>, attributes: &[(&'static str, &str)]) {
+    if let Some(span) = current() {
+        span.event(level, message, attributes);
+    }
+}
+
+/// Add an attribute to the current span; nothing without one.
+pub fn attr(key: &'static str, value: impl Into<Value>) {
+    let value = value.into();
+    if let Some(span) = current() {
+        span.attr(key, value);
+    }
+}
+
+/// Like [`attr`], copying `value` into the span.
+pub fn attr_str(key: &'static str, value: &str) {
+    if let Some(span) = current() {
+        span.attr_str(key, value);
+    }
+}
+
+/// Run a future inside a span.
+pub trait Instrument: Future + Sized {
+    /// `span` is current whenever the future is polled, or dropped, and ends
+    /// with it.
+    fn instrument(self, span: Span) -> Instrumented<Self> {
+        Instrumented {
+            future: Some(self),
+            span: Some(span),
+        }
+    }
+}
+
+impl<F: Future> Instrument for F {}
+
+/// See [`Instrument::instrument`].
+#[pin_project(PinnedDrop)]
+pub struct Instrumented<F> {
+    #[pin]
+    future: Option<F>,
+    /// `None` once the future is over: the span does not wait for the drop.
+    span: Option<Span>,
+}
+
+impl<F: Future> Future for Instrumented<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<F::Output> {
+        let mut this = self.project();
+        let span = this.span.as_ref().expect("polled after completion");
+        let output = ready!(span.in_scope(|| {
+            let future = this.future.as_mut().as_pin_mut().expect("still running");
+            let output = future.poll(cx);
+            if output.is_ready() {
+                this.future.set(None);
+            }
+            output
+        }));
+        *this.span = None;
+        Poll::Ready(output)
+    }
+}
+
+#[pinned_drop]
+impl<F> PinnedDrop for Instrumented<F> {
+    fn drop(self: Pin<&mut Self>) {
+        let mut this = self.project();
+        if let Some(span) = this.span {
+            span.in_scope(|| this.future.set(None));
         }
     }
 }
@@ -448,11 +661,6 @@ impl Drop for Batch {
 mod tests {
     use super::*;
 
-    use std::time::Instant;
-
-    use crate::allocator::count;
-    use crate::tracing as current;
-
     fn text(span: &SpanData, value: Value) -> &str {
         match value {
             Value::Str(s) => span.str(s),
@@ -463,8 +671,8 @@ mod tests {
     #[test]
     fn a_span_reads_back_what_it_recorded() {
         let exporter = Exporter::install();
-        let mut outer = Span::root("outer", Level::Info);
-        let mut inner = outer.child("inner", Level::Info);
+        let outer = Span::root("outer", Level::Info);
+        let inner = Span::under(outer.context(), "inner", Level::Info);
         // Interleaved: each call lands on the span it is made on.
         outer.attr_str("path", &String::from("/users/42"));
         inner.attr("rows", 3i64);
@@ -475,7 +683,7 @@ mod tests {
             &[("db", "eu")],
         );
         inner.event(Level::Info, format_args!("done"));
-        let outer_id = outer.data().id;
+        let outer_id = outer.context().span;
         drop(outer);
         drop(inner);
 
@@ -503,34 +711,36 @@ mod tests {
     #[test]
     fn a_recycled_span_starts_empty_and_small() {
         let exporter = Exporter::install();
-        let mut span = Span::root("large", Level::Info);
+        let span = Span::root("large", Level::Info);
         for _ in 0..100 {
             span.attr_str("k", &"x".repeat(100));
             span.event_with(Level::Info, format_args!("e"), &[("k", "v")]);
         }
-        let address = std::ptr::from_ref(span.data());
+        let address = span.data;
         drop(span);
         drop(exporter.try_next());
 
         let span = Span::root("next", Level::Info);
-        let data = span.data();
-        assert_eq!(std::ptr::from_ref(data), address, "not recycled");
-        assert!(data.attributes.is_empty() && data.events.is_empty());
-        assert!(data.event_attributes.is_empty() && data.text.is_empty());
-        assert!(data.text.capacity() <= KEPT_TEXT);
-        assert!(data.attributes.capacity() <= KEPT_ATTRIBUTES);
-        assert!(data.events.capacity() <= KEPT_EVENTS);
+        assert_eq!(span.data, address, "not recycled");
+        span.recorder().with(|data| {
+            assert!(data.attributes.is_empty() && data.events.is_empty());
+            assert!(data.event_attributes.is_empty() && data.text.is_empty());
+            assert!(data.text.capacity() <= KEPT_TEXT);
+            assert!(data.attributes.capacity() <= KEPT_ATTRIBUTES);
+            assert!(data.events.capacity() <= KEPT_EVENTS);
+        });
     }
 
     #[test]
     fn text_past_the_limit_is_cut_on_a_character() {
-        let mut span = Span::root("s", Level::Info);
+        let span = Span::root("s", Level::Info);
         span.attr_str("a", &"x".repeat(MAX_TEXT - 1));
         span.attr_str("b", "é");
         span.event(Level::Info, format_args!("{}", String::from("late")));
-        let data = span.data();
-        assert_eq!(text(data, data.attributes[1].value), "");
-        assert_eq!(data.str(data.events[0].message), "l");
+        span.recorder().with(|data| {
+            assert_eq!(text(data, data.attributes[1].value), "");
+            assert_eq!(data.str(data.events[0].message), "l");
+        });
     }
 
     #[test]
@@ -545,140 +755,234 @@ mod tests {
         });
     }
 
-    const ROUNDS: u64 = 1000;
-
-    /// Allocations, bytes and time per round of `f`, one per turn of the event
-    /// loop, once warm.
-    async fn measure(rounds: u64, f: impl Fn()) -> (f64, f64, f64) {
-        for _ in 0..rounds {
-            f();
-            crate::yield_now().await;
-        }
-        let ((calls, bytes), started) = (count::get(), Instant::now());
-        for _ in 0..rounds {
-            f();
-            crate::yield_now().await;
-        }
-        let elapsed = started.elapsed();
-        let (calls_after, bytes_after) = count::get();
-        let per = |n: u64| n as f64 / rounds as f64;
-        (
-            per(calls_after - calls),
-            per(bytes_after - bytes),
-            elapsed.as_nanos() as f64 / rounds as f64,
-        )
-    }
-
-    fn plain() {
-        Span::root("s", Level::Error).attr("k", 1i64);
-    }
-
-    fn dynamic() {
-        Span::root("s", Level::Error).attr_str("path", "/users/42");
-    }
-
-    fn large() {
-        let mut span = Span::root("s", Level::Error);
-        for _ in 0..10 {
-            span.attr_str("k", "a value");
-        }
-        for _ in 0..6 {
-            span.event_with(Level::Error, format_args!("evt"), &[("a", "b")]);
+    /// Polls `future` to its end, `between` running after each pending poll.
+    fn drive<F: Future>(future: F, mut between: impl FnMut()) -> F::Output {
+        let mut future = std::pin::pin!(future);
+        let mut cx = TaskContext::from_waker(Waker::noop());
+        loop {
+            match future.as_mut().poll(&mut cx) {
+                Poll::Ready(output) => return output,
+                Poll::Pending => between(),
+            }
         }
     }
 
-    fn formatted() {
-        let mut span = Span::root("s", Level::Error);
-        span.event(
-            Level::Error,
-            format_args!("x = {}", std::hint::black_box(42)),
+    /// Pending `n` times.
+    async fn turns(mut n: u32) {
+        poll_fn(|_| match n {
+            0 => Poll::Ready(()),
+            _ => {
+                n -= 1;
+                Poll::Pending
+            }
+        })
+        .await
+    }
+
+    fn named<'a>(batch: &'a Batch, name: &str) -> &'a SpanData {
+        batch.iter().find(|s| s.name == name).expect(name)
+    }
+
+    fn messages(span: &SpanData) -> Vec<&str> {
+        span.events.iter().map(|e| span.str(e.message)).collect()
+    }
+
+    fn say(what: &str) {
+        event(Level::Info, format_args!("{what}"));
+    }
+
+    /// Two futures polled by one task: each records on its own span, and
+    /// neither hangs under the other.
+    #[test]
+    fn concurrent_futures_keep_to_their_own_span() {
+        let exporter = Exporter::install();
+        let request = Span::root("request", Level::Info);
+        let id = request.context().span;
+        let query = |name: &'static str, n: u32| {
+            async move {
+                say(name);
+                turns(n).await;
+                say(name);
+            }
+            .instrument(Span::new(name, Level::Info))
+        };
+        drive(
+            async {
+                let mut a = std::pin::pin!(query("a", 1));
+                let mut b = std::pin::pin!(query("b", 3));
+                let (mut a_done, mut b_done) = (false, false);
+                poll_fn(|cx| {
+                    a_done = a_done || a.as_mut().poll(cx).is_ready();
+                    b_done = b_done || b.as_mut().poll(cx).is_ready();
+                    say("request");
+                    if a_done && b_done {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                })
+                .await;
+            }
+            .instrument(request),
+            || assert_eq!(Context::current(), None),
+        );
+
+        let batch = exporter.try_next().unwrap();
+        for name in ["a", "b"] {
+            let span = named(&batch, name);
+            assert_eq!(span.parent, id);
+            assert_eq!(messages(span), [name, name]);
+        }
+        assert_eq!(messages(named(&batch, "request")), ["request"; 4]);
+        // Ended when its future did, not when it was dropped with the other's.
+        assert_eq!(batch.iter().next().unwrap().name, "a");
+    }
+
+    #[test]
+    fn scopes_nest_and_unwind() {
+        let exporter = Exporter::install();
+        say("nowhere");
+        let outer = Span::new("outer", Level::Info);
+        outer.in_scope(|| {
+            let inner = Span::new("inner", Level::Info);
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                inner.in_scope(|| {
+                    say("in");
+                    std::panic::resume_unwind(Box::new(()));
+                })
+            }));
+            assert!(unwound.is_err());
+            drop(inner);
+            say("out");
+            attr("k", 1i64);
+        });
+        assert_eq!(Context::current(), None);
+        drop(outer);
+
+        let batch = exporter.try_next().unwrap();
+        let (outer, inner) = (named(&batch, "outer"), named(&batch, "inner"));
+        assert_eq!(messages(outer), ["out"]);
+        assert_eq!(messages(inner), ["in"]);
+        assert_eq!(outer.attributes.len(), 1);
+        assert_eq!(inner.parent, outer.id);
+    }
+
+    /// Records on the current span while being formatted into it, enough to
+    /// move everything the outer event may point at.
+    struct Chatty;
+
+    impl fmt::Display for Chatty {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("<")?;
+            for _ in 0..50 {
+                attr_str("from", "a display, at some length");
+                event_with(Level::Info, format_args!("{}", 7), &[("k", "v")]);
+            }
+            f.write_str(">")
+        }
+    }
+
+    #[test]
+    fn a_display_may_record_on_the_span_it_is_written_to() {
+        let exporter = Exporter::install();
+        let span = Span::root("s", Level::Info);
+        span.in_scope(|| event_with(Level::Info, format_args!("{Chatty}"), &[("last", "one")]));
+        drop(span);
+
+        let batch = exporter.try_next().unwrap();
+        let span = named(&batch, "s");
+        assert_eq!((span.events.len(), span.attributes.len()), (51, 50));
+        let last = &span.events[50];
+        assert!(span.str(last.message).starts_with("<") && span.str(last.message).ends_with(">"));
+        assert_eq!(span.event_attributes(last)[0].key, "last");
+        assert_eq!(span.str(span.events[0].message), "7");
+    }
+
+    /// Speaks when dropped.
+    struct Last;
+
+    impl Drop for Last {
+        fn drop(&mut self) {
+            say("dropped");
+        }
+    }
+
+    #[test]
+    fn a_future_is_dropped_inside_its_span() {
+        let exporter = Exporter::install();
+        let held = |n| {
+            async move {
+                let _last = Last;
+                turns(n).await;
+            }
+            .instrument(Span::root("s", Level::Info))
+        };
+        // Cancelled half way, never polled, then run to its end.
+        let mut cancelled = Box::pin(held(1));
+        let mut cx = TaskContext::from_waker(Waker::noop());
+        assert!(cancelled.as_mut().poll(&mut cx).is_pending());
+        drop(cancelled);
+        drop(held(1));
+        drive(held(1), || ());
+
+        let batch = exporter.try_next().unwrap();
+        let said: Vec<_> = batch.iter().map(messages).collect();
+        assert_eq!(said, [vec!["dropped"], vec![], vec!["dropped"]]);
+        assert_eq!(Context::current(), None);
+    }
+
+    #[cfg(feature = "simulation")]
+    #[test]
+    fn a_task_hangs_its_spans_under_the_one_it_was_spawned_in() {
+        use crate::deterministic_testing::FakeRing;
+        use crate::runtime::RuntimeInner;
+
+        let (fake, _handle) = FakeRing::builder().virtual_time().build();
+        RuntimeInner::simulated(fake).block_on::<(), _>(
+            async {
+                let exporter = Exporter::install();
+                let request = Span::new("request", Level::Info);
+                let id = request.context();
+                let (task, killed) = request.in_scope(|| {
+                    let task = crate::spawn(async {
+                        say("on no span: the parent's is not ours");
+                        crate::yield_now().await;
+                        let span = Span::new("task", Level::Info);
+                        crate::spawn(async {}.instrument(Span::under(
+                            span.context(),
+                            "grandchild",
+                            Level::Info,
+                        )))
+                        .await;
+                    });
+                    let killed = crate::spawn(
+                        async {
+                            let _last = Last;
+                            std::future::pending::<()>().await;
+                        }
+                        .instrument(Span::new("killed", Level::Info)),
+                    );
+                    (task, killed)
+                });
+                // The parent ends first: its tasks only kept where it was.
+                drop(request);
+                task.await;
+                killed.kill();
+                crate::yield_now().await;
+                crate::yield_now().await;
+
+                let batch = exporter.try_next().unwrap();
+                assert!(batch.iter().all(|s| s.trace_id == id.trace_id));
+                assert_eq!(named(&batch, "task").parent, id.span);
+                assert_eq!(named(&batch, "grandchild").parent, named(&batch, "task").id);
+                assert_eq!(messages(named(&batch, "killed")), ["dropped"]);
+                assert!(named(&batch, "request").events.is_empty());
+                assert_eq!(Context::current(), None);
+            },
+            |run| run(),
         );
     }
 
-    async fn export() {
-        let exporter = Exporter::install();
-        loop {
-            let batch = exporter.next().await;
-            std::hint::black_box(batch.iter().count());
-        }
-    }
-
-    #[test]
-    fn a_warm_worker_exports_spans_without_allocating() {
-        crate::runtime::main_thread(async {
-            let exporter = crate::spawn(export());
-            crate::yield_now().await;
-            for f in [plain, dynamic, large, formatted] {
-                let (calls, ..) = crate::spawn(measure(ROUNDS, f)).await;
-                assert_eq!(calls, 0.0);
-            }
-            exporter.kill();
-        });
-    }
-
-    struct Discard;
-
-    impl current::Collector for Discard {
-        async fn process(&mut self, batch: Vec<current::SpanWrapper>) {
-            std::hint::black_box(batch.len());
-        }
-    }
-
-    /// Both spans under the same load. Run with
-    /// `--release --features tracing --ignored --nocapture`.
-    #[test]
-    #[ignore]
-    fn compare_with_the_current_span() {
-        const ROUNDS: u64 = 300_000;
-        let print = |name: &str, (calls, bytes, ns): (f64, f64, f64)| {
-            println!("{name:<28} {calls:>5.2} alloc {bytes:>6.0} B {ns:>6.0} ns");
-        };
-
-        println!("{} B moved per span", size_of::<current::SpanWrapper>());
-        crate::main_thread_traced::<(), _, _>(|| Discard, async move {
-            let cases: [(&str, fn()); 5] = [
-                ("loop alone", || ()),
-                ("current, static", || {
-                    let _s = current::new_span("s", Level::Error)
-                        .attr(current::KeyValue::new("k", 1i64));
-                }),
-                ("current, one dynamic", || {
-                    let _s = current::new_span("s", Level::Error).attr_dyn("path", "/users/42");
-                }),
-                ("current, 10 attrs 6 events", || {
-                    let mut s = current::new_span("s", Level::Error);
-                    for _ in 0..10 {
-                        s = s.attr_dyn("k", "a value");
-                    }
-                    for _ in 0..6 {
-                        current::event_attrs(Level::Error, "evt", &[("a", "b")]);
-                    }
-                }),
-                ("current, formatted event", || {
-                    let _s = current::new_span("s", Level::Error);
-                    crate::error!("x = {}", std::hint::black_box(42));
-                }),
-            ];
-            for (name, f) in cases {
-                print(name, crate::spawn(measure(ROUNDS, f)).await);
-            }
-        });
-
-        println!("{} B moved per span", size_of::<Span>());
-        crate::runtime::main_thread(async move {
-            let exporter = crate::spawn(export());
-            crate::yield_now().await;
-            let cases: [(&str, fn()); 5] = [
-                ("loop alone", || ()),
-                ("pooled, static", plain),
-                ("pooled, one dynamic", dynamic),
-                ("pooled, 10 attrs 6 events", large),
-                ("pooled, formatted event", formatted),
-            ];
-            for (name, f) in cases {
-                print(name, crate::spawn(measure(ROUNDS, f)).await);
-            }
-            exporter.kill();
-        });
-    }
+    #[cfg(not(miri))]
+    mod cost;
 }

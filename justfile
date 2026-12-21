@@ -90,6 +90,10 @@ test-sim *args:
 miri *args:
     MIRIFLAGS="{{MIRIFLAGS}}" cargo +nightly miri test -p slopio --features simulation {{MIRI_SUITES}} {{args}}
 
+# The pooled spans: inline tests, picked by name so that none opens a real ring
+miri-tracing:
+    MIRIFLAGS="{{MIRIFLAGS}}" cargo +nightly miri test -p slopio --features tracing,simulation --lib tracing::pooled
+
 # One suite, optionally one test:  just miri-one cancellation a_multishot
 miri-one suite filter="":
     MIRIFLAGS="{{MIRIFLAGS}}" cargo +nightly miri test -p slopio --features simulation --test {{suite}} {{filter}}
