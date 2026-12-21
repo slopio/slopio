@@ -49,10 +49,21 @@ impl AcceptError {
             Self::Cancelled => Continuation::Continue,
             // `Other` holds a positive errno here, unlike `CompletionError`.
             Self::Other(code) => match *code {
-                // ECONNABORTED: the peer left before we took the connection.
-                libc::EINTR | libc::EAGAIN | libc::EWOULDBLOCK | libc::ECONNABORTED => {
-                    Continuation::Continue
-                }
+                libc::EINTR | libc::EAGAIN | libc::EWOULDBLOCK => Continuation::Continue,
+                // The new connection failed, not the listener: accept(2) hands
+                // over errors pending on it, to be treated like EAGAIN.
+                // EOPNOTSUPP is on its list too but stays fatal: it is also the
+                // answer for a socket that cannot accept, forever.
+                libc::ECONNABORTED
+                | libc::ECONNRESET
+                | libc::ETIMEDOUT
+                | libc::EPROTO
+                | libc::ENOPROTOOPT
+                | libc::ENETDOWN
+                | libc::ENETUNREACH
+                | libc::EHOSTDOWN
+                | libc::EHOSTUNREACH
+                | libc::ENONET => Continuation::Continue,
                 // Out of descriptors or memory. Another holder has to release
                 // one; re-arming on the spot only burns the worker that would.
                 libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM => {

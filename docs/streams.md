@@ -28,7 +28,7 @@ The queue depth bounds how many completions can be waiting for you, and for rece
 
 ## Accept errors
 
-`MultiAccept` yields `Result<SocketWrapper, AcceptError>`. Errors that concern one connection only, such as a client that gave up before being accepted, are skipped and never reach you. Running out of descriptors or memory (`EMFILE`, `ENFILE`, `ENOBUFS`, `ENOMEM`) is reported, and the listener stays open: the next `next().await` accepts again. Back off a little before polling after one of these, since the process has to release something first. Any other error is reported once, and the stream then ends.
+`MultiAccept` yields `Result<SocketWrapper, AcceptError>`. Errors that concern one connection only, such as a client that gave up before being accepted or a network error pending on it, are skipped and never reach you. Running out of descriptors or memory (`EMFILE`, `ENFILE`, `ENOBUFS`, `ENOMEM`) is reported, and the listener stays open: the next `next().await` accepts again. Back off a little before polling after one of these, since the process has to release something first. Any other error is reported once, and the stream then ends.
 
 ## Buffers you hold are buffers the kernel cannot use
 

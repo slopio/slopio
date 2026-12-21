@@ -444,3 +444,68 @@ fn a_stream_stopped_on_a_dry_ring_ends_without_an_error() {
 
     assert!(end);
 }
+
+/// Accepts on a listener whose first op fails with `errno`, then would deliver
+/// a connection: the first two things the stream yields.
+fn accept_after(errno: i32) -> Vec<String> {
+    let (fake, handle) = FakeRing::builder().virtual_time().build();
+
+    RuntimeInner::simulated(fake).block_on::<(), _>(
+        async move {
+            let mut accept = MultiAccept::new(0).unwrap();
+            let fd = accept.socket().fd();
+            handle.on_multishot_accept(fd, [AcceptEvent::Error(errno)]);
+            handle.on_multishot_accept(
+                fd,
+                [AcceptEvent::Connection, AcceptEvent::Error(libc::EINVAL)],
+            );
+
+            let mut seen = Vec::new();
+            for _ in 0..2 {
+                seen.push(match accept.next().await {
+                    Some(Ok(_)) => "connection".to_string(),
+                    Some(Err(AcceptError::Other(errno))) => format!("errno {errno}"),
+                    Some(Err(AcceptError::Cancelled)) => "cancelled".to_string(),
+                    None => "end".to_string(),
+                });
+            }
+            seen
+        },
+        |run| run(),
+    )
+}
+
+/// A network error pending on the new connection says nothing of the listener:
+/// it is skipped and the accept re-armed.
+#[test]
+fn an_error_on_the_new_connection_does_not_end_the_listener() {
+    for errno in [
+        libc::ECONNABORTED,
+        libc::ECONNRESET,
+        libc::ETIMEDOUT,
+        libc::EPROTO,
+        libc::ENOPROTOOPT,
+        libc::ENETDOWN,
+        libc::ENETUNREACH,
+        libc::EHOSTDOWN,
+        libc::EHOSTUNREACH,
+        libc::ENONET,
+    ] {
+        assert_eq!(
+            accept_after(errno),
+            ["connection".to_string(), format!("errno {}", libc::EINVAL)],
+            "after errno {errno}"
+        );
+    }
+}
+
+/// An error of the listener itself is reported once and ends the stream.
+#[test]
+fn an_error_on_the_listener_ends_the_stream() {
+    for errno in [libc::EINVAL, libc::EOPNOTSUPP] {
+        assert_eq!(
+            accept_after(errno),
+            [format!("errno {errno}"), "end".to_string()]
+        );
+    }
+}
