@@ -24,10 +24,14 @@
 //!   puts back is alive too.
 //! - A reference to the data never leaves this module while the span is open,
 //!   and no code of the caller's runs while one exists: a `Display` may well
-//!   record an event of its own. So text is formatted through [`UpTo`], which
-//!   takes a reference for each piece only.
+//!   record an event of its own. So text is formatted aside, then copied in.
 //!
-//! Not here yet: events outside a span, a bounded queue.
+//! # Limits
+//!
+//! Everything a worker keeps is bounded, and what goes past a bound is counted:
+//! what one span holds, the ended spans waiting for the collector, the pool.
+//!
+//! Not here yet: macros and levels, span kinds, statuses and links.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 // Boxed so that a span moves as one pointer, from open to export to pool.
@@ -40,18 +44,32 @@ use std::marker::PhantomData;
 use std::ops::Range;
 use std::pin::Pin;
 use std::ptr::NonNull;
+use std::str::FromStr;
 use std::task::{Context as TaskContext, Poll, Waker, ready};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use pin_project::{pin_project, pinned_drop};
 use rand::Rng;
 
 use crate::runtime::TIME_DRIVER;
+use crate::runtime::time::timeout;
 use crate::tracing::task::Level;
 use crate::tracing::types::{SpanId, TraceId};
 
 /// Text one span holds at most; what goes past it is cut.
 const MAX_TEXT: usize = 64 * 1024;
+/// Attributes and events one span holds at most, as OpenTelemetry has them.
+const MAX_ATTRIBUTES: usize = 128;
+const MAX_EVENTS: usize = 128;
+/// Attributes of all its events together.
+const MAX_EVENT_ATTRIBUTES: usize = 1024;
+
+/// Memory of the ended spans waiting for the collector, at most: one that
+/// falls behind loses the newest.
+const MAX_WAITING: usize = 8 * 1024 * 1024;
+
+/// How long [`traced`] waits for the last spans to be exported.
+const FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// What a recycled span keeps: past this, a large one gives its memory back.
 const KEPT_TEXT: usize = 1024;
@@ -126,7 +144,7 @@ pub struct Event {
 ///
 /// let exporter = Exporter::install();
 /// let batch = exporter.try_next().unwrap();
-/// let span = batch.iter().next().unwrap();
+/// let span = batch.spans().next().unwrap();
 /// let Value::Str(text) = span.attributes[0].value else { panic!() };
 /// let kept = span.str(text);
 /// drop(batch);
@@ -144,9 +162,14 @@ pub struct SpanData {
     pub end: SystemTime,
     pub attributes: Vec<KeyValue>,
     pub events: Vec<Event>,
+    /// Attributes, its events' included, and events left out for want of room.
+    pub dropped_attributes: u32,
+    pub dropped_events: u32,
     /// Those of every event, one event's after another's.
     event_attributes: Vec<KeyValue>,
     text: String,
+    /// Not a span: the carrier of one event recorded outside any.
+    loose: bool,
 }
 
 impl SpanData {
@@ -177,8 +200,30 @@ impl SpanData {
             end: SystemTime::UNIX_EPOCH,
             attributes: Vec::new(),
             events: Vec::new(),
+            dropped_attributes: 0,
+            dropped_events: 0,
             event_attributes: Vec::new(),
             text: String::new(),
+            loose: false,
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        size_of::<Self>()
+            + self.text.capacity()
+            + (self.attributes.capacity() + self.event_attributes.capacity())
+                * size_of::<KeyValue>()
+            + self.events.capacity() * size_of::<Event>()
+    }
+
+    /// Append `s`, cut to the room left.
+    fn copy(&mut self, s: &str) -> Str {
+        let start = self.text.len();
+        let end = s.floor_char_boundary(MAX_TEXT - start);
+        self.text.push_str(&s[..end]);
+        Str::Dynamic {
+            start: start as u32,
+            len: end as u32,
         }
     }
 
@@ -188,6 +233,9 @@ impl SpanData {
         clear(&mut self.event_attributes, KEPT_ATTRIBUTES);
         self.text.clear();
         self.text.shrink_to(KEPT_TEXT);
+        self.dropped_attributes = 0;
+        self.dropped_events = 0;
+        self.loose = false;
     }
 }
 
@@ -196,7 +244,9 @@ fn clear<T>(list: &mut Vec<T>, kept: usize) {
     list.shrink_to(kept);
 }
 
-/// Where a span opened now would hang: in which trace, under which span.
+/// A place in a trace: what a span opened there hangs under.
+///
+/// Reads and prints as a W3C `traceparent`, to cross processes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Context {
     pub trace_id: TraceId,
@@ -207,7 +257,76 @@ impl Context {
     /// That of the current span; in a task with none open, that of the span
     /// the task was spawned under.
     pub fn current() -> Option<Self> {
-        SCOPE.get().context
+        match SCOPE.get().place {
+            Place::Under(context) => Some(context),
+            Place::Nowhere | Place::Muted => None,
+        }
+    }
+}
+
+impl fmt::Display for Context {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let trace_id = u128::from_be_bytes(self.trace_id.to_bytes());
+        let span = u64::from_be_bytes(self.span.to_bytes());
+        write!(f, "00-{trace_id:032x}-{span:016x}-01")
+    }
+}
+
+/// Not a `traceparent` this can hang a span under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InvalidTraceparent;
+
+impl fmt::Display for InvalidTraceparent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("invalid traceparent")
+    }
+}
+
+impl std::error::Error for InvalidTraceparent {}
+
+impl FromStr for Context {
+    type Err = InvalidTraceparent;
+
+    /// A version after `00` may append fields, which are ignored.
+    fn from_str(s: &str) -> Result<Self, InvalidTraceparent> {
+        /// `digits` lowercase hexadecimal digits: `from_str_radix` alone takes
+        /// a sign, capitals and any length.
+        fn hex(field: Option<&str>, digits: usize) -> Result<u128, InvalidTraceparent> {
+            field
+                .filter(|f| f.len() == digits)
+                .filter(|f| f.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+                .and_then(|f| u128::from_str_radix(f, 16).ok())
+                .ok_or(InvalidTraceparent)
+        }
+
+        let mut fields = s.split('-');
+        let version = hex(fields.next(), 2)?;
+        let trace_id = hex(fields.next(), 32)?;
+        let span = hex(fields.next(), 16)?;
+        hex(fields.next(), 2)?;
+        let more = fields.next().is_some();
+        if version == 0xff || (version == 0 && more) || trace_id == 0 || span == 0 {
+            return Err(InvalidTraceparent);
+        }
+        Ok(Self {
+            trace_id: trace_id.into(),
+            span: (span as u64).into(),
+        })
+    }
+}
+
+/// Where the running code stands, which the tasks it spawns inherit.
+#[derive(Clone, Copy)]
+pub(crate) enum Place {
+    Nowhere,
+    Under(Context),
+    /// In the collector or a task of its: exporting spans must not make more.
+    Muted,
+}
+
+impl Place {
+    pub(crate) fn current() -> Self {
+        SCOPE.get().place
     }
 }
 
@@ -215,10 +334,15 @@ impl Context {
 #[derive(Clone, Copy)]
 struct Scope {
     span: Option<NonNull<SpanData>>,
-    context: Option<Context>,
+    place: Place,
 }
 
-thread_local!(static SCOPE: Cell<Scope> = const { Cell::new(Scope { span: None, context: None }) });
+thread_local!(static SCOPE: Cell<Scope> = const {
+    Cell::new(Scope {
+        span: None,
+        place: Place::Nowhere,
+    })
+});
 
 /// Puts back the scope it replaced, on unwind too. Never handed out.
 struct Restore(Scope);
@@ -235,27 +359,50 @@ impl Drop for Restore {
     }
 }
 
-/// Run `f` as a task spawned under `context`: no span is current yet, and the
-/// ones it opens hang there.
-pub(crate) fn in_task<R>(context: Option<Context>, f: impl FnOnce() -> R) -> R {
-    let _restore = Restore::after(Scope {
-        span: None,
-        context,
-    });
+/// Run `f` as a task spawned at `place`: no span is current yet, and the ones
+/// it opens hang there.
+pub(crate) fn in_task<R>(place: Place, f: impl FnOnce() -> R) -> R {
+    let _restore = Restore::after(Scope { span: None, place });
     f()
 }
 
-/// Appends to the text of an open span, up to [`MAX_TEXT`], cutting on a
-/// character boundary.
-struct UpTo(NonNull<SpanData>);
+/// A message as the caller gives it, formatted before any span is touched.
+enum Message {
+    Static(&'static str),
+    Formatted(String),
+}
 
-impl fmt::Write for UpTo {
+impl Message {
+    fn format(args: fmt::Arguments<'_>) -> Self {
+        // A constant has nothing to format, so nothing to copy.
+        if let Some(s) = args.as_str() {
+            return Self::Static(s);
+        }
+        // Empty for a message formatted inside another: only that one allocates.
+        let mut text = WORKER
+            .try_with(|w| std::mem::take(&mut w.borrow_mut().scratch))
+            .unwrap_or_default();
+        // Fails once full, which cuts it.
+        let _ = UpTo(&mut text).write_fmt(args);
+        Self::Formatted(text)
+    }
+
+    fn give_back(self) {
+        if let Self::Formatted(mut text) = self {
+            text.clear();
+            text.shrink_to(KEPT_TEXT);
+            let _ = WORKER.try_with(|w| w.borrow_mut().scratch = text);
+        }
+    }
+}
+
+/// Appends up to [`MAX_TEXT`], cutting on a character boundary.
+struct UpTo<'a>(&'a mut String);
+
+impl fmt::Write for UpTo<'_> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        // SAFETY: the span is open, see `Recorder`; `s` is the caller's and
-        // cannot point into it, and nothing else runs until this returns.
-        let text = unsafe { &mut (*self.0.as_ptr()).text };
-        let room = MAX_TEXT - text.len();
-        text.push_str(&s[..s.floor_char_boundary(room)]);
+        let room = MAX_TEXT - self.0.len();
+        self.0.push_str(&s[..s.floor_char_boundary(room)]);
         if s.len() > room {
             Err(fmt::Error)
         } else {
@@ -283,67 +430,78 @@ impl Recorder {
         f(unsafe { &mut *self.0.as_ptr() })
     }
 
-    /// An event recorded by a `Display` of `args` leaves its text in the middle
-    /// of this one's.
-    fn write(self, args: fmt::Arguments<'_>) -> Str {
-        // A constant has nothing to format, so nothing to copy.
-        if let Some(s) = args.as_str() {
-            return Str::Static(s);
-        }
-        let start = self.with(|d| d.text.len());
-        // Fails once the text is full, which cuts it.
-        let _ = UpTo(self.0).write_fmt(args);
-        self.since(start)
-    }
-
-    fn copy(self, s: &str) -> Str {
-        let start = self.with(|d| d.text.len());
-        let _ = UpTo(self.0).write_str(s);
-        self.since(start)
-    }
-
-    fn since(self, start: usize) -> Str {
-        Str::Dynamic {
-            start: start as u32,
-            len: (self.with(|d| d.text.len()) - start) as u32,
-        }
-    }
-
     fn attr(self, key: &'static str, value: Value) {
-        self.with(|d| d.attributes.push(KeyValue { key, value }));
+        self.with(|d| {
+            if d.attributes.len() == MAX_ATTRIBUTES {
+                d.dropped_attributes += 1;
+                return;
+            }
+            d.attributes.push(KeyValue { key, value });
+        });
     }
 
     fn attr_str(self, key: &'static str, value: &str) {
-        self.attr(key, Value::Str(self.copy(value)));
+        self.with(|d| {
+            if d.attributes.len() == MAX_ATTRIBUTES {
+                d.dropped_attributes += 1;
+                return;
+            }
+            let value = Value::Str(d.copy(value));
+            d.attributes.push(KeyValue { key, value });
+        });
+    }
+
+    /// Counts the event as dropped if there is none.
+    fn no_room_for_event(self) -> bool {
+        self.with(|d| {
+            let full = d.events.len() == MAX_EVENTS;
+            d.dropped_events += u32::from(full);
+            full
+        })
     }
 
     fn event(self, level: Level, message: fmt::Arguments<'_>, attributes: &[(&'static str, &str)]) {
-        let message = self.write(message);
+        if self.no_room_for_event() {
+            return;
+        }
+        // The caller's code: it may record here too, or fill the span.
+        let message = Message::format(message);
         let time = now();
-        // Nothing of the caller's from here on, so the attributes stay together.
-        let start = self.with(|d| d.event_attributes.len()) as u32;
-        for &(key, value) in attributes {
-            let value = Value::Str(self.copy(value));
-            self.with(|d| d.event_attributes.push(KeyValue { key, value }));
+        if self.no_room_for_event() {
+            return message.give_back();
         }
         self.with(|d| {
+            let text = match &message {
+                Message::Static(s) => Str::Static(s),
+                Message::Formatted(s) => d.copy(s),
+            };
+            let start = d.event_attributes.len();
+            let kept = attributes.len().min(MAX_EVENT_ATTRIBUTES - start);
+            for &(key, value) in &attributes[..kept] {
+                let value = Value::Str(d.copy(value));
+                d.event_attributes.push(KeyValue { key, value });
+            }
+            d.dropped_attributes += (attributes.len() - kept) as u32;
             d.events.push(Event {
-                message,
+                message: text,
                 level,
                 time,
-                attributes: start..d.event_attributes.len() as u32,
+                attributes: start as u32..(start + kept) as u32,
             });
         });
+        message.give_back();
     }
 }
 
-/// An open span; dropping it ends it and hands it to the worker's exporter.
+/// An open span; dropping it ends it and hands it to the worker's collector.
 ///
-/// Stays on its thread, whose pool it came from.
+/// Stays on its thread, whose pool it came from. One opened by the collector
+/// itself records nothing.
 #[derive(Debug)]
 pub struct Span {
-    /// From `Box::into_raw`, owned.
-    data: NonNull<SpanData>,
+    /// From `Box::leak`, owned.
+    data: Option<NonNull<SpanData>>,
+    _not_send: PhantomData<*const ()>,
 }
 
 impl Span {
@@ -367,49 +525,74 @@ impl Span {
     }
 
     fn open(name: &'static str, level: Level, trace_id: TraceId, parent: SpanId) -> Self {
-        let mut data = WORKER
-            .with_borrow_mut(|w| w.pool.pop())
-            .unwrap_or_else(|| Box::new(SpanData::empty()));
+        if matches!(Place::current(), Place::Muted) {
+            return Self::from_box(None);
+        }
+        let mut data = from_pool();
         data.trace_id = trace_id;
         data.id = rand::thread_rng().r#gen::<u64>().into();
         data.parent = parent;
         data.name = name;
         data.level = level;
         data.start = now();
+        Self::from_box(Some(data))
+    }
+
+    /// What carries an event recorded at `context`, on no span.
+    fn loose(context: Option<Context>, level: Level) -> Self {
+        let mut data = from_pool();
+        data.trace_id = context.map_or(TraceId::INVALID, |c| c.trace_id);
+        data.id = SpanId::INVALID;
+        data.parent = context.map_or(SpanId::INVALID, |c| c.span);
+        data.name = "";
+        data.level = level;
+        data.loose = true;
+        Self::from_box(Some(data))
+    }
+
+    fn from_box(data: Option<Box<SpanData>>) -> Self {
         Self {
-            // `Box::into_non_null` is unstable; a box is never null.
-            data: NonNull::from(Box::leak(data)),
+            data: data.map(|data| NonNull::from(Box::leak(data))),
+            _not_send: PhantomData,
         }
     }
 
-    pub fn context(&self) -> Context {
-        self.recorder().with(|d| Context {
+    /// `None` if this span records nothing.
+    pub fn context(&self) -> Option<Context> {
+        Some(self.recorder()?.with(|d| Context {
             trace_id: d.trace_id,
             span: d.id,
-        })
+        }))
     }
 
     /// Run `f` with this span current.
     pub fn in_scope<R>(&self, f: impl FnOnce() -> R) -> R {
-        let _restore = Restore::after(Scope {
-            span: Some(self.data),
-            context: Some(self.context()),
+        let _restore = self.context().map(|context| {
+            Restore::after(Scope {
+                span: self.data,
+                place: Place::Under(context),
+            })
         });
         f()
     }
 
     pub fn attr(&self, key: &'static str, value: impl Into<Value>) {
-        self.recorder().attr(key, value.into());
+        let value = value.into();
+        if let Some(span) = self.recorder() {
+            span.attr(key, value);
+        }
     }
 
     /// Like [`attr`](Self::attr), copying `value` into the span.
     pub fn attr_str(&self, key: &'static str, value: &str) {
-        self.recorder().attr_str(key, value);
+        if let Some(span) = self.recorder() {
+            span.attr_str(key, value);
+        }
     }
 
-    /// Record an event; `format_args!` writes straight into the span.
+    /// Record an event. Its message is not formatted if there is no room for it.
     pub fn event(&self, level: Level, message: fmt::Arguments<'_>) {
-        self.recorder().event(level, message, &[]);
+        self.event_with(level, message, &[]);
     }
 
     /// Like [`event`](Self::event), with attributes, their text copied.
@@ -419,20 +602,25 @@ impl Span {
         message: fmt::Arguments<'_>,
         attributes: &[(&'static str, &str)],
     ) {
-        self.recorder().event(level, message, attributes);
+        if let Some(span) = self.recorder() {
+            span.event(level, message, attributes);
+        }
     }
 
-    fn recorder(&self) -> Recorder {
+    fn recorder(&self) -> Option<Recorder> {
         // SAFETY: open until dropped, and every use is within a borrow of it.
-        unsafe { Recorder::new(self.data) }
+        self.data.map(|data| unsafe { Recorder::new(data) })
     }
 }
 
 impl Drop for Span {
     fn drop(&mut self) {
-        // SAFETY: from a box in `open`, given back here only. No scope points
+        let Some(data) = self.data else {
+            return;
+        };
+        // SAFETY: from a box in `from_box`, given back here only. No scope points
         // at it any more: each one borrows the span, or owns it.
-        let mut data = unsafe { Box::from_raw(self.data.as_ptr()) };
+        let mut data = unsafe { Box::from_raw(data.as_ptr()) };
         data.end = now();
         // The thread may be exiting, its worker gone: the span goes with it.
         let waker = WORKER.try_with(|w| w.borrow_mut().close(data));
@@ -443,13 +631,22 @@ impl Drop for Span {
     }
 }
 
+fn from_pool() -> Box<SpanData> {
+    WORKER
+        .try_with(|w| w.borrow_mut().pool.pop())
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| Box::new(SpanData::empty()))
+}
+
 fn current() -> Option<Recorder> {
     // SAFETY: the scope that set it is on the stack below the caller, who uses
     // the recorder before returning to it.
     SCOPE.get().span.map(|data| unsafe { Recorder::new(data) })
 }
 
-/// Record an event on the current span; nothing without one.
+/// Record an event on the current span. Without one it is exported on its own,
+/// with the [`Context`] of the task if it was spawned under a span.
 pub fn event(level: Level, message: fmt::Arguments<'_>) {
     event_with(level, message, &[]);
 }
@@ -457,7 +654,12 @@ pub fn event(level: Level, message: fmt::Arguments<'_>) {
 /// Like [`event`], with attributes, their text copied.
 pub fn event_with(level: Level, message: fmt::Arguments<'_>, attributes: &[(&'static str, &str)]) {
     if let Some(span) = current() {
-        span.event(level, message, attributes);
+        return span.event(level, message, attributes);
+    }
+    let muted = matches!(Place::current(), Place::Muted);
+    let exporting = WORKER.try_with(|w| w.borrow().exporting).unwrap_or(false);
+    if exporting && !muted {
+        Span::loose(Context::current(), level).event_with(level, message, attributes);
     }
 }
 
@@ -540,9 +742,17 @@ struct Worker {
     pool: Vec<Box<SpanData>>,
     /// Ended, waiting for the exporter.
     ended: Vec<Box<SpanData>>,
+    /// Memory of `ended`, up to [`MAX_WAITING`].
+    waiting: usize,
+    /// Spans and loose events that found no room there, since the last batch.
+    dropped: u64,
     /// The last batch's list, emptied, to become `ended` again.
     spare: Vec<Box<SpanData>>,
+    /// Where a message is formatted, empty between two.
+    scratch: String,
     exporting: bool,
+    /// No batch is coming after the spans already there.
+    closing: bool,
     exporter: Option<Waker>,
 }
 
@@ -550,8 +760,12 @@ thread_local!(static WORKER: RefCell<Worker> = const {
     RefCell::new(Worker {
         pool: Vec::new(),
         ended: Vec::new(),
+        waiting: 0,
+        dropped: 0,
         spare: Vec::new(),
+        scratch: String::new(),
         exporting: false,
+        closing: false,
         exporter: None,
     })
 });
@@ -562,6 +776,13 @@ impl Worker {
             self.recycle(data);
             return None;
         }
+        let bytes = data.bytes();
+        if self.waiting + bytes > MAX_WAITING {
+            self.dropped += 1;
+            self.recycle(data);
+            return None;
+        }
+        self.waiting += bytes;
         self.ended.push(data);
         self.exporter.take()
     }
@@ -577,15 +798,65 @@ impl Worker {
         if self.ended.is_empty() {
             return None;
         }
+        self.waiting = 0;
         let spare = std::mem::take(&mut self.spare);
         Some(Batch {
-            spans: std::mem::replace(&mut self.ended, spare),
+            records: std::mem::replace(&mut self.ended, spare),
+            dropped: std::mem::take(&mut self.dropped),
             _not_send: PhantomData,
         })
     }
 }
 
-/// Receives the spans ended on this thread; without one they are discarded.
+/// Where a worker's spans go. Each worker has its own.
+pub trait Collector {
+    /// Called with everything ended since the last call returned. Nothing this
+    /// or the tasks it spawns record is exported in turn.
+    fn export(&mut self, batch: &Batch) -> impl Future<Output = ()>;
+}
+
+/// Run `root`, exporting this thread's spans through `collector`.
+///
+/// Meant for the runtime's root future: once it is over, waits up to five
+/// seconds for what already ended to be exported. Panics if the thread's spans
+/// are exported already.
+pub async fn traced<C: Collector + 'static, F: Future>(mut collector: C, root: F) -> F::Output {
+    let exporter = Exporter::install();
+    let mut export = in_task(Place::Muted, || {
+        crate::spawn(async move {
+            while let Some(batch) = next_batch().await {
+                collector.export(&batch).await;
+            }
+        })
+    });
+    let output = root.await;
+    exporter.close();
+    if timeout(FLUSH_TIMEOUT, &mut export).await.is_err() {
+        export.kill();
+        // The scheduler drops it on its next pass.
+        crate::yield_now().await;
+    }
+    output
+}
+
+/// Everything ended since the last batch, once there is something; `None` once
+/// the exporter is closing and all of it was given.
+async fn next_batch() -> Option<Batch> {
+    poll_fn(|cx| {
+        WORKER.with_borrow_mut(|w| match w.take() {
+            Some(batch) => Poll::Ready(Some(batch)),
+            None if w.closing => Poll::Ready(None),
+            None => {
+                w.exporter = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        })
+    })
+    .await
+}
+
+/// Keeps the spans ended on this thread for a collector; without one they are
+/// discarded. [`traced`] is this and the task that reads them.
 pub struct Exporter {
     _not_send: PhantomData<*const ()>,
 }
@@ -596,28 +867,25 @@ impl Exporter {
         WORKER.with_borrow_mut(|w| {
             assert!(!w.exporting, "this thread already exports its spans");
             w.exporting = true;
+            w.closing = false;
         });
         Self {
             _not_send: PhantomData,
         }
     }
 
-    /// Every span ended since the last batch, once there is one.
-    pub async fn next(&self) -> Batch {
-        poll_fn(|cx| {
-            WORKER.with_borrow_mut(|w| match w.take() {
-                Some(batch) => Poll::Ready(batch),
-                None => {
-                    w.exporter = Some(cx.waker().clone());
-                    Poll::Pending
-                }
-            })
-        })
-        .await
-    }
-
     pub fn try_next(&self) -> Option<Batch> {
         WORKER.with_borrow_mut(Worker::take)
+    }
+
+    fn close(&self) {
+        let waker = WORKER.with_borrow_mut(|w| {
+            w.closing = true;
+            w.exporter.take()
+        });
+        if let Some(waker) = waker {
+            waker.wake();
+        }
     }
 }
 
@@ -633,26 +901,58 @@ impl Drop for Exporter {
     }
 }
 
-/// Ended spans; dropping it gives them back to the thread's pool.
+/// Ended spans, and events recorded outside any; dropping it gives their memory
+/// back to the thread's pool.
 pub struct Batch {
-    spans: Vec<Box<SpanData>>,
+    records: Vec<Box<SpanData>>,
+    dropped: u64,
     _not_send: PhantomData<*const ()>,
 }
 
+/// An event recorded outside any span.
+pub struct LooseEvent<'a> {
+    /// The span its task was spawned under.
+    pub context: Option<Context>,
+    pub event: &'a Event,
+    /// What reads its text and attributes; no more of a span than that.
+    pub data: &'a SpanData,
+}
+
 impl Batch {
-    pub fn iter(&self) -> impl Iterator<Item = &SpanData> {
-        self.spans.iter().map(|s| &**s)
+    /// In the order they ended.
+    pub fn spans(&self) -> impl Iterator<Item = &SpanData> {
+        self.records.iter().filter(|r| !r.loose).map(|r| &**r)
+    }
+
+    pub fn events(&self) -> impl Iterator<Item = LooseEvent<'_>> {
+        let loose = self.records.iter().filter(|r| r.loose);
+        loose.flat_map(|data| {
+            data.events.iter().map(|event| LooseEvent {
+                context: (data.trace_id != TraceId::INVALID).then_some(Context {
+                    trace_id: data.trace_id,
+                    span: data.parent,
+                }),
+                event,
+                data,
+            })
+        })
+    }
+
+    /// Spans and loose events lost since the last batch, the collector being
+    /// too far behind.
+    pub fn dropped(&self) -> u64 {
+        self.dropped
     }
 }
 
 impl Drop for Batch {
     fn drop(&mut self) {
-        let mut spans = std::mem::take(&mut self.spans);
+        let mut records = std::mem::take(&mut self.records);
         let _ = WORKER.try_with(|w| {
             let mut w = w.borrow_mut();
-            spans.drain(..).for_each(|s| w.recycle(s));
-            spans.shrink_to(MAX_POOLED);
-            w.spare = spans;
+            records.drain(..).for_each(|r| w.recycle(r));
+            records.shrink_to(MAX_POOLED);
+            w.spare = records;
         });
     }
 }
@@ -672,7 +972,7 @@ mod tests {
     fn a_span_reads_back_what_it_recorded() {
         let exporter = Exporter::install();
         let outer = Span::root("outer", Level::Info);
-        let inner = Span::under(outer.context(), "inner", Level::Info);
+        let inner = Span::under(outer.context().unwrap(), "inner", Level::Info);
         // Interleaved: each call lands on the span it is made on.
         outer.attr_str("path", &String::from("/users/42"));
         inner.attr("rows", 3i64);
@@ -683,12 +983,12 @@ mod tests {
             &[("db", "eu")],
         );
         inner.event(Level::Info, format_args!("done"));
-        let outer_id = outer.context().span;
+        let outer_id = outer.context().unwrap().span;
         drop(outer);
         drop(inner);
 
         let batch = exporter.try_next().unwrap();
-        let [outer, inner] = batch.iter().collect::<Vec<_>>()[..] else {
+        let [outer, inner] = batch.spans().collect::<Vec<_>>()[..] else {
             panic!("two spans")
         };
         assert_eq!(text(outer, outer.attributes[0].value), "/users/42");
@@ -722,7 +1022,7 @@ mod tests {
 
         let span = Span::root("next", Level::Info);
         assert_eq!(span.data, address, "not recycled");
-        span.recorder().with(|data| {
+        span.recorder().unwrap().with(|data| {
             assert!(data.attributes.is_empty() && data.events.is_empty());
             assert!(data.event_attributes.is_empty() && data.text.is_empty());
             assert!(data.text.capacity() <= KEPT_TEXT);
@@ -737,7 +1037,7 @@ mod tests {
         span.attr_str("a", &"x".repeat(MAX_TEXT - 1));
         span.attr_str("b", "é");
         span.event(Level::Info, format_args!("{}", String::from("late")));
-        span.recorder().with(|data| {
+        span.recorder().unwrap().with(|data| {
             assert_eq!(text(data, data.attributes[1].value), "");
             assert_eq!(data.str(data.events[0].message), "l");
         });
@@ -780,7 +1080,7 @@ mod tests {
     }
 
     fn named<'a>(batch: &'a Batch, name: &str) -> &'a SpanData {
-        batch.iter().find(|s| s.name == name).expect(name)
+        batch.spans().find(|s| s.name == name).expect(name)
     }
 
     fn messages(span: &SpanData) -> Vec<&str> {
@@ -797,7 +1097,7 @@ mod tests {
     fn concurrent_futures_keep_to_their_own_span() {
         let exporter = Exporter::install();
         let request = Span::root("request", Level::Info);
-        let id = request.context().span;
+        let id = request.context().unwrap().span;
         let query = |name: &'static str, n: u32| {
             async move {
                 say(name);
@@ -835,7 +1135,7 @@ mod tests {
         }
         assert_eq!(messages(named(&batch, "request")), ["request"; 4]);
         // Ended when its future did, not when it was dropped with the other's.
-        assert_eq!(batch.iter().next().unwrap().name, "a");
+        assert_eq!(batch.spans().next().unwrap().name, "a");
     }
 
     #[test]
@@ -893,9 +1193,20 @@ mod tests {
         let span = named(&batch, "s");
         assert_eq!((span.events.len(), span.attributes.len()), (51, 50));
         let last = &span.events[50];
-        assert!(span.str(last.message).starts_with("<") && span.str(last.message).ends_with(">"));
+        assert_eq!(span.str(last.message), "<>");
         assert_eq!(span.event_attributes(last)[0].key, "last");
         assert_eq!(span.str(span.events[0].message), "7");
+    }
+
+    #[test]
+    fn a_display_that_fills_the_span_leaves_no_room_for_its_event() {
+        let span = Span::root("s", Level::Info);
+        // 50 events each time, then the one they come from.
+        span.in_scope(|| (0..3).for_each(|_| event(Level::Info, format_args!("{Chatty}"))));
+        span.recorder().unwrap().with(|d| {
+            assert_eq!(d.events.len(), MAX_EVENTS);
+            assert_eq!(d.dropped_events as usize, 3 * 51 - MAX_EVENTS);
+        });
     }
 
     /// Speaks when dropped.
@@ -926,7 +1237,7 @@ mod tests {
         drive(held(1), || ());
 
         let batch = exporter.try_next().unwrap();
-        let said: Vec<_> = batch.iter().map(messages).collect();
+        let said: Vec<_> = batch.spans().map(messages).collect();
         assert_eq!(said, [vec!["dropped"], vec![], vec!["dropped"]]);
         assert_eq!(Context::current(), None);
     }
@@ -942,14 +1253,14 @@ mod tests {
             async {
                 let exporter = Exporter::install();
                 let request = Span::new("request", Level::Info);
-                let id = request.context();
+                let id = request.context().unwrap();
                 let (task, killed) = request.in_scope(|| {
                     let task = crate::spawn(async {
-                        say("on no span: the parent's is not ours");
+                        say("between spans");
                         crate::yield_now().await;
                         let span = Span::new("task", Level::Info);
                         crate::spawn(async {}.instrument(Span::under(
-                            span.context(),
+                            span.context().unwrap(),
                             "grandchild",
                             Level::Info,
                         )))
@@ -972,15 +1283,204 @@ mod tests {
                 crate::yield_now().await;
 
                 let batch = exporter.try_next().unwrap();
-                assert!(batch.iter().all(|s| s.trace_id == id.trace_id));
+                assert!(batch.spans().all(|s| s.trace_id == id.trace_id));
                 assert_eq!(named(&batch, "task").parent, id.span);
                 assert_eq!(named(&batch, "grandchild").parent, named(&batch, "task").id);
                 assert_eq!(messages(named(&batch, "killed")), ["dropped"]);
                 assert!(named(&batch, "request").events.is_empty());
+                let [loose] = &batch.events().collect::<Vec<_>>()[..] else {
+                    panic!("one loose event")
+                };
+                assert_eq!(loose.context, Some(id));
+                assert_eq!(loose.data.str(loose.event.message), "between spans");
                 assert_eq!(Context::current(), None);
             },
             |run| run(),
         );
+    }
+
+    #[test]
+    fn what_a_span_has_no_room_for_is_counted() {
+        let span = Span::root("s", Level::Info);
+        for i in 0..MAX_EVENTS + 5 {
+            span.attr("k", i as i64);
+            span.attr_str("k", "v");
+            span.event_with(Level::Info, format_args!("{i}"), &[("k", "v"); 10]);
+        }
+        span.recorder().unwrap().with(|d| {
+            assert_eq!((d.attributes.len(), d.events.len()), (128, 128));
+            assert_eq!(d.dropped_events, 5);
+            assert_eq!(d.event_attributes.len(), MAX_EVENT_ATTRIBUTES);
+            let recorded = 2 * (MAX_EVENTS + 5) + 10 * MAX_EVENTS;
+            let kept = MAX_ATTRIBUTES + MAX_EVENT_ATTRIBUTES;
+            assert_eq!(d.dropped_attributes as usize, recorded - kept);
+            assert!(d.event_attributes(d.events.last().unwrap()).is_empty());
+        });
+    }
+
+    #[test]
+    fn a_collector_that_falls_behind_loses_the_newest_and_is_told() {
+        let exporter = Exporter::install();
+        let large = "x".repeat(MAX_TEXT);
+        let fit = MAX_WAITING / MAX_TEXT;
+        for _ in 0..fit + 10 {
+            Span::root("s", Level::Info).attr_str("k", &large);
+        }
+        say("too late");
+        let batch = exporter.try_next().unwrap();
+        let kept = batch.spans().count();
+        assert!(kept < fit && kept > fit / 2, "kept {kept}");
+        // The event is small enough to fit where a span did not.
+        let recorded = kept + batch.events().count() + batch.dropped() as usize;
+        assert_eq!(recorded, fit + 10 + 1);
+        drop(batch);
+
+        // Room again, and the count started over.
+        drop(Span::root("next", Level::Info));
+        let batch = exporter.try_next().unwrap();
+        assert_eq!((batch.spans().count(), batch.dropped()), (1, 0));
+    }
+
+    #[test]
+    fn an_event_outside_any_span_is_exported_on_its_own() {
+        say("nobody listens");
+        let exporter = Exporter::install();
+        let who = String::from("disk");
+        event_with(Level::Error, format_args!("{who} full"), &[("path", "/")]);
+        drop(Span::root("s", Level::Info));
+
+        let batch = exporter.try_next().unwrap();
+        assert_eq!(batch.spans().count(), 1);
+        let events: Vec<_> = batch.events().collect();
+        let [
+            LooseEvent {
+                context: None,
+                event,
+                data,
+            },
+        ] = events[..]
+        else {
+            panic!("one event, of no trace")
+        };
+        assert_eq!(data.str(event.message), "disk full");
+        assert!(matches!(event.level, Level::Error));
+        assert_eq!(text(data, data.event_attributes(event)[0].value), "/");
+    }
+
+    #[test]
+    fn a_context_crosses_as_a_traceparent() {
+        let context = Span::root("s", Level::Info).context().unwrap();
+        assert_eq!(context.to_string().parse(), Ok(context));
+
+        let (trace, span) = ("0af7651916cd43dd8448eb211c80319c", "b7ad6b7169203331");
+        let parse = |s: String| s.parse::<Context>();
+        assert!(parse(format!("00-{trace}-{span}-00")).is_ok());
+        assert!(parse(format!("01-{trace}-{span}-01-later")).is_ok());
+        for invalid in [
+            format!("00-{trace}-{span}-01-more"),
+            format!("ff-{trace}-{span}-01"),
+            format!("00-{trace}-{span}"),
+            format!("00-{}-{span}-01", "0".repeat(32)),
+            format!("00-{trace}-{}-01", "0".repeat(16)),
+            format!("00-{}-{span}-01", trace.to_uppercase()),
+            format!("00-+{}-{span}-01", &trace[1..]),
+            "00-+1-2".to_string(),
+            String::new(),
+        ] {
+            assert_eq!(parse(invalid.clone()), Err(InvalidTraceparent), "{invalid}");
+        }
+    }
+
+    #[cfg(feature = "simulation")]
+    mod exporting {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        use super::*;
+        use crate::deterministic_testing::FakeRing;
+        use crate::runtime::RuntimeInner;
+        use crate::runtime::time::Sleep;
+
+        fn simulated<F: Future>(root: F) -> F::Output {
+            let (fake, _handle) = FakeRing::builder().virtual_time().build();
+            RuntimeInner::simulated(fake).block_on::<(), _>(root, |run| run())
+        }
+
+        /// Takes `delay` per batch, and records spans of its own.
+        struct Names {
+            seen: Rc<RefCell<Vec<&'static str>>>,
+            delay: Duration,
+        }
+
+        impl Collector for Names {
+            async fn export(&mut self, batch: &Batch) {
+                say("the collector talks");
+                crate::spawn(async {
+                    say("so does its task");
+                    Span::new("export", Level::Info).in_scope(|| say("exported"));
+                })
+                .instrument(Span::new("batch", Level::Info))
+                .await;
+                assert_eq!(batch.events().count(), 0);
+                if !self.delay.is_zero() {
+                    Sleep::during(self.delay).await;
+                }
+                self.seen.borrow_mut().extend(batch.spans().map(|s| s.name));
+            }
+        }
+
+        #[test]
+        fn the_last_spans_are_exported_and_the_collectors_own_are_not() {
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            let names = Names {
+                seen: seen.clone(),
+                delay: Duration::from_millis(100),
+            };
+            let output = simulated(traced(names, async {
+                drop(Span::new("first", Level::Info));
+                Sleep::during(Duration::from_millis(50)).await;
+                // While the first batch is on its way.
+                drop(Span::new("second", Level::Info));
+                async {}.instrument(Span::new("last", Level::Info)).await;
+                7
+            }));
+            assert_eq!(output, 7);
+            assert_eq!(seen.take(), ["first", "second", "last"]);
+            WORKER.with_borrow(|w| assert!(!w.exporting && w.ended.is_empty()));
+        }
+
+        struct Stuck(Rc<Cell<bool>>);
+
+        impl Collector for Stuck {
+            async fn export(&mut self, _: &Batch) {
+                std::future::pending().await
+            }
+        }
+
+        impl Drop for Stuck {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+
+        #[test]
+        fn a_stuck_collector_holds_the_end_for_five_seconds() {
+            let dropped = Rc::new(Cell::new(false));
+            // Twice: the first leaves the thread able to export again.
+            for _ in 0..2 {
+                dropped.set(false);
+                let waited = simulated(async {
+                    let start = crate::runtime::now();
+                    traced(Stuck(dropped.clone()), async {
+                        drop(Span::new("s", Level::Info));
+                    })
+                    .await;
+                    crate::runtime::now().duration_since(start).unwrap()
+                });
+                assert!(waited >= FLUSH_TIMEOUT && waited < FLUSH_TIMEOUT * 2);
+                assert!(dropped.get());
+            }
+        }
     }
 
     #[cfg(not(miri))]

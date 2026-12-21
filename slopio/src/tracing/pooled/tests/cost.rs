@@ -59,28 +59,31 @@ fn burst() {
     (0..BURST).for_each(|_| dynamic());
 }
 
-async fn export() {
-    let exporter = Exporter::install();
-    loop {
-        let batch = exporter.next().await;
-        black_box(batch.iter().count());
+struct Discard;
+
+impl Collector for Discard {
+    async fn export(&mut self, batch: &Batch) {
+        black_box(batch.spans().count());
     }
+}
+
+fn loose() {
+    event_with(
+        Level::Error,
+        format_args!("x = {}", black_box(42)),
+        &[("a", "b")],
+    );
 }
 
 #[test]
 fn a_warm_worker_exports_spans_without_allocating() {
-    crate::runtime::main_thread(async {
-        let exporter = crate::spawn(export());
-        crate::yield_now().await;
-        for f in [plain, dynamic, large, formatted, burst] {
+    crate::runtime::main_thread(traced(Discard, async {
+        for f in [plain, dynamic, large, formatted, burst, loose] {
             let (calls, ..) = crate::spawn(measure(1000, 1, f)).await;
             assert_eq!(calls, 0.0);
         }
-        exporter.kill();
-    });
+    }));
 }
-
-struct Discard;
 
 impl current::Collector for Discard {
     async fn process(&mut self, batch: Vec<current::SpanWrapper>) {
@@ -157,10 +160,8 @@ fn compare_with_the_current_span() {
             ],
         ),
     );
-    crate::runtime::main_thread(async {
-        let exporter = crate::spawn(export());
-        crate::yield_now().await;
-        run("pooled", [plain, dynamic, large, formatted, burst]).await;
-        exporter.kill();
-    });
+    crate::runtime::main_thread(traced(
+        Discard,
+        run("pooled", [plain, dynamic, large, formatted, burst]),
+    ));
 }

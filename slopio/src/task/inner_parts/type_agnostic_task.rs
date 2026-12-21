@@ -51,9 +51,7 @@ impl TypeAgnosticTask {
         #[cfg(feature = "tracing")]
         let prev = swap_current_task_tracing(&mut header.tracing);
         #[cfg(feature = "tracing")]
-        crate::tracing::pooled::in_task(header.context, || unsafe {
-            (header.vtable.poll)(self.ptr)
-        });
+        crate::tracing::pooled::in_task(header.place, || unsafe { (header.vtable.poll)(self.ptr) });
         #[cfg(not(feature = "tracing"))]
         unsafe {
             (header.vtable.poll)(self.ptr)

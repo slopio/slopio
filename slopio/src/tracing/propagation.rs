@@ -1,3 +1,4 @@
+use crate::tracing::pooled::Context;
 use crate::tracing::task::with_current_task_tracing;
 use crate::tracing::types::{SpanId, TraceId};
 
@@ -15,11 +16,6 @@ pub fn inject() -> Option<String> {
 
 /// Parse a W3C `traceparent` header value into `(TraceId, SpanId)`.
 pub fn extract(traceparent: &str) -> Option<(TraceId, SpanId)> {
-    let mut parts = traceparent.split('-');
-    if parts.next()? != "00" {
-        return None;
-    }
-    let trace_id = u128::from_str_radix(parts.next()?, 16).ok()?;
-    let span_id = u64::from_str_radix(parts.next()?, 16).ok()?;
-    Some((TraceId::from(trace_id), SpanId::from(span_id)))
+    let context: Context = traceparent.parse().ok()?;
+    Some((context.trace_id, context.span))
 }

@@ -23,7 +23,7 @@ pub struct Metadata {
     pub(crate) tracing: TaskTelemetry,
     /// Where the task was spawned, for `tracing::pooled`.
     #[cfg(feature = "tracing")]
-    context: Option<crate::tracing::pooled::Context>,
+    place: crate::tracing::pooled::Place,
 }
 
 enum State<T: Future> {
