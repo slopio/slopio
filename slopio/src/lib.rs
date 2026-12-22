@@ -8,6 +8,7 @@ pub mod http;
 pub mod io_driver;
 pub mod machine;
 pub mod macros;
+pub mod metrics;
 pub mod net;
 pub mod runtime;
 pub mod streams;

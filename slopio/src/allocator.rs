@@ -18,7 +18,7 @@ pub(crate) struct Mimalloc;
 
 /// Allocations and reallocations made by this thread, for tests that pin how
 /// many something makes.
-#[cfg(all(test, feature = "tracing"))]
+#[cfg(test)]
 pub(crate) mod count {
     use std::cell::Cell;
 
@@ -43,7 +43,7 @@ const WORD: usize = size_of::<usize>();
 unsafe impl GlobalAlloc for Mimalloc {
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        #[cfg(all(test, feature = "tracing"))]
+        #[cfg(test)]
         count::add(layout.size());
         let p = match layout.align() {
             align if align <= WORD => unsafe { mi::mi_malloc(layout.size()) },
@@ -54,7 +54,7 @@ unsafe impl GlobalAlloc for Mimalloc {
 
     #[inline]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        #[cfg(all(test, feature = "tracing"))]
+        #[cfg(test)]
         count::add(layout.size());
         let p = match layout.align() {
             align if align <= WORD => unsafe { mi::mi_zalloc(layout.size()) },
@@ -70,7 +70,7 @@ unsafe impl GlobalAlloc for Mimalloc {
 
     #[inline]
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        #[cfg(all(test, feature = "tracing"))]
+        #[cfg(test)]
         count::add(new_size);
         let p = match layout.align() {
             align if align <= WORD => unsafe { mi::mi_realloc(ptr.cast(), new_size) },
