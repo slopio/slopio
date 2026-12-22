@@ -487,7 +487,10 @@ fn a_context_crosses_as_a_traceparent() {
 
     let (trace, span) = ("0af7651916cd43dd8448eb211c80319c", "b7ad6b7169203331");
     let parse = |s: String| s.parse::<Context>();
-    assert!(parse(format!("00-{trace}-{span}-00")).is_ok());
+    assert!(!parse(format!("00-{trace}-{span}-00")).unwrap().sampled);
+    // Only the first bit says so.
+    assert!(!parse(format!("00-{trace}-{span}-02")).unwrap().sampled);
+    assert!(parse(format!("00-{trace}-{span}-03")).unwrap().sampled);
     assert!(parse(format!("01-{trace}-{span}-01-later")).is_ok());
     for invalid in [
         format!("00-{trace}-{span}-01-more"),
@@ -502,6 +505,35 @@ fn a_context_crosses_as_a_traceparent() {
     ] {
         assert_eq!(parse(invalid.clone()), Err(InvalidTraceparent), "{invalid}");
     }
+}
+
+#[test]
+fn an_unsampled_caller_is_followed_and_only_warnings_are_kept() {
+    let exporter = Exporter::install();
+    let header = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-00";
+    let caller: Context = header.parse().unwrap();
+    let span = Span::under(caller, "s", Level::Info);
+    span.attr("k", 1i64);
+    span.event(Level::Info, format_args!("dropped"));
+    span.in_scope(|| {
+        let child = Span::new("child", Level::Info);
+        // What a third service gets.
+        assert_eq!(child.context().unwrap().to_string(), header);
+        child.in_scope(|| {
+            say("dropped too");
+            set_error(format_args!("nowhere to go"));
+            event(Level::Warn, format_args!("kept {}", 1));
+        });
+    });
+    span.event(Level::Error, format_args!("kept 2"));
+    drop(span);
+
+    let batch = exporter.try_next().unwrap();
+    assert_eq!(batch.spans().count(), 0);
+    let kept: Vec<_> = batch.events().collect();
+    let texts: Vec<_> = kept.iter().map(|e| e.data.str(e.event.message)).collect();
+    assert_eq!(texts, ["kept 1", "kept 2"]);
+    assert!(kept.iter().all(|e| e.context == Some(caller)));
 }
 
 #[cfg(feature = "simulation")]

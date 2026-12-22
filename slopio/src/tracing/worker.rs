@@ -237,6 +237,7 @@ impl Batch {
                     trace_id: data.trace_id,
                     span: data.parent,
                     remote: data.parent_is_remote,
+                    sampled: data.context_is_sampled,
                 }),
                 event,
                 data,

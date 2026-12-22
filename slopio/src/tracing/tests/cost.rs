@@ -48,7 +48,7 @@ fn large() {
             attr_str(key, "a value");
         }
         for _ in 0..6 {
-            event_with(Level::Error, format_args!("evt"), &[("a", "b")]);
+            event_with(Level::Info, format_args!("evt"), &[("a", "b")]);
         }
     });
 }
@@ -60,6 +60,17 @@ fn formatted() {
 
 fn burst() {
     (0..BURST).for_each(|_| dynamic());
+}
+
+/// The large one, in a trace that is not kept.
+fn unsampled() {
+    let caller = Context {
+        trace_id: 1.into(),
+        span: 1.into(),
+        remote: true,
+        sampled: false,
+    };
+    Span::under(caller, "s", Level::Error).in_scope(large);
 }
 
 struct Discard;
@@ -81,7 +92,7 @@ fn loose() {
 #[test]
 fn a_warm_worker_exports_spans_without_allocating() {
     crate::runtime::main_thread(traced(Discard, async {
-        for f in [plain, dynamic, large, formatted, burst, loose] {
+        for f in [plain, dynamic, large, formatted, burst, loose, unsampled] {
             let (calls, ..) = crate::spawn(measure(1000, 1, f)).await;
             assert_eq!(calls, 0.0);
         }
@@ -93,13 +104,14 @@ fn a_warm_worker_exports_spans_without_allocating() {
 #[ignore = "a number to compare, not an assertion"]
 fn span_cost() {
     crate::runtime::main_thread(traced(Discard, async {
-        let cases: [(&str, fn(), u64); 6] = [
+        let cases: [(&str, fn(), u64); 7] = [
             ("static", plain, 1),
             ("one dynamic", dynamic, 1),
             ("10 attrs 6 events", large, 1),
             ("formatted event", formatted, 1),
             ("burst", burst, BURST),
             ("event outside a span", loose, 1),
+            ("not sampled", unsampled, 1),
         ];
         for (name, f, spans) in cases {
             let (calls, bytes, ns) = crate::spawn(measure(300_000 / spans, spans, f)).await;

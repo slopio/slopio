@@ -14,7 +14,7 @@ use super::data::{
     MAX_TEXT, SpanData, SpanId, SpanKind, Status, Str, TraceId, Value,
 };
 use super::worker::{WORKER, now};
-use super::{Level, id, level_enabled};
+use super::{Level, id, level_enabled, sampling};
 
 /// A message as the caller gives it, formatted before any span is touched.
 enum Message {
@@ -171,12 +171,15 @@ impl Recorder {
 /// An open span; dropping it ends it and hands it to the worker's collector.
 ///
 /// Stays on its thread, whose pool it came from. One opened by the collector
-/// itself records nothing.
+/// itself records nothing, nor does one of a trace that is not
+/// [kept](super::Sampling), but for its warnings and errors.
 #[derive(Debug)]
 #[must_use = "a span ends when it is dropped; run code in it with `in_scope` or `instrument`"]
 pub struct Span {
     /// From `Box::leak`, owned.
     pub(super) data: Option<NonNull<SpanData>>,
+    /// In place of `data` in a trace that is not kept: what to pass on.
+    unsampled: Option<Context>,
     _not_send: PhantomData<*const ()>,
 }
 
@@ -215,6 +218,7 @@ impl Span {
     pub const fn disabled() -> Self {
         Self {
             data: None,
+            unsampled: None,
             _not_send: PhantomData,
         }
     }
@@ -223,8 +227,23 @@ impl Span {
         if matches!(Place::current(), Place::Muted) {
             return Self::disabled();
         }
+        let trace_id = parent.map_or_else(id::trace, |p| p.trace_id);
+        if !parent.map_or_else(|| sampling::keeps(trace_id), |p| p.sampled) {
+            // The caller's own context if there is one: should something further
+            // on be recorded after all, it hangs under a span that may exist.
+            let context = parent.unwrap_or_else(|| Context {
+                trace_id,
+                span: id::span(),
+                remote: false,
+                sampled: false,
+            });
+            return Self {
+                unsampled: Some(context),
+                ..Self::disabled()
+            };
+        }
         let mut data = from_pool();
-        data.trace_id = parent.map_or_else(id::trace, |p| p.trace_id);
+        data.trace_id = trace_id;
         data.id = id::span();
         data.parent = parent.map_or(SpanId::INVALID, |p| p.span);
         data.parent_is_remote = parent.is_some_and(|p| p.remote);
@@ -243,6 +262,7 @@ impl Span {
         data.name = "";
         data.level = level;
         data.parent_is_remote = context.is_some_and(|c| c.remote);
+        data.context_is_sampled = context.is_some_and(|c| c.sampled);
         data.loose = true;
         Self::from_box(data)
     }
@@ -250,16 +270,22 @@ impl Span {
     fn from_box(data: Box<SpanData>) -> Self {
         Self {
             data: Some(NonNull::from(Box::leak(data))),
+            unsampled: None,
             _not_send: PhantomData,
         }
     }
 
-    /// `None` if this span records nothing.
+    /// What to pass on for others to hang under this span; `None` if it was
+    /// opened by the collector, or above the level compiled in.
     pub fn context(&self) -> Option<Context> {
-        Some(self.recorder()?.with(|d| Context {
+        let Some(span) = self.recorder() else {
+            return self.unsampled;
+        };
+        Some(span.with(|d| Context {
             trace_id: d.trace_id,
             span: d.id,
             remote: false,
+            sampled: true,
         }))
     }
 
@@ -305,6 +331,8 @@ impl Span {
         }
         if let Some(span) = self.recorder() {
             span.event(level, message, attributes);
+        } else if self.unsampled.is_some() {
+            event_alone(self.unsampled, level, message, attributes);
         }
     }
 
@@ -391,10 +419,24 @@ fn record(level: Level, message: fmt::Arguments<'_>, attributes: &[(&'static str
     if let Some(span) = current() {
         return span.event(level, message, attributes);
     }
-    let muted = matches!(Place::current(), Place::Muted);
-    let exporting = WORKER.try_with(|w| w.borrow().exporting).unwrap_or(false);
-    if exporting && !muted {
-        Span::loose(Context::current(), level).event_with(level, message, attributes);
+    if !matches!(Place::current(), Place::Muted) {
+        event_alone(Context::current(), level, message, attributes);
+    }
+}
+
+/// Export an event that is on no span, unless its trace is not kept: then only
+/// if it warns of something, which is worth more than the trace being whole.
+fn event_alone(
+    context: Option<Context>,
+    level: Level,
+    message: fmt::Arguments<'_>,
+    attributes: &[(&'static str, &str)],
+) {
+    if context.is_some_and(|c| !c.sampled) && level > Level::Warn {
+        return;
+    }
+    if WORKER.try_with(|w| w.borrow().exporting).unwrap_or(false) {
+        Span::loose(context, level).event_with(level, message, attributes);
     }
 }
 

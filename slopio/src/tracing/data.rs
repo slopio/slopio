@@ -172,6 +172,8 @@ pub struct SpanData {
     pub(super) text: String,
     /// Not a span: the carrier of one event recorded outside any.
     pub(super) loose: bool,
+    /// Of the context a loose event has; a span is always sampled.
+    pub(super) context_is_sampled: bool,
 }
 
 impl SpanData {
@@ -212,6 +214,7 @@ impl SpanData {
             event_attributes: Vec::new(),
             text: String::new(),
             loose: false,
+            context_is_sampled: true,
         }
     }
 

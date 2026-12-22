@@ -50,6 +50,22 @@ An attribute set twice keeps the last value. Log with `info!`, `warn!`, `error!`
 
 A `Context` is a place in a trace. It prints as a W3C `traceparent` header value and parses from one, strictly. `Context::current()` is what to send, and `Span::under` the parsed context joins the caller's trace.
 
+The flag it carries is honoured: a trace its caller does not keep is not recorded here either, and is passed on as such.
+
+## Keeping fewer traces
+
+By default every trace is kept. `Sampling::AtStart` chooses as a trace starts, and all of its spans follow, across tasks and services:
+
+```rust
+tracing::set_sampling(Sampling::AtStart { one_in: 100 });
+```
+
+It can be called at any time, from any thread, on a signal or from an admin route for instance. Traces already started stay as they were chosen; `tracing::sampling()` is what to put back afterwards. The setting only counts for the traces started here: one joined through `Span::under` follows its caller.
+
+A trace that is not kept records nothing and passes its `Context` on. Its `warn!` and `error!` are still exported, on their own, with its trace id. An error only told through `set_error` is not.
+
+Kept traces are a sample: they do not count requests.
+
 ## Writing a collector
 
 `Collector::export` is given a `Batch`: `spans()`, `events()` for those outside any span, and `dropped()`. Dynamic text belongs to its span, so it is read through it, `span.str(text)`, and cannot be kept past the batch. What the collector and the tasks it spawns record is ignored: it would feed itself forever.
@@ -68,4 +84,4 @@ Telemetry is designed so that you can leave it on in production at the `info` le
 
 ## What is not there yet
 
-There is no sampling. The OTLP exporter has one setting, the endpoint, over plaintext HTTP/2; a batch that fails or is unanswered after ten seconds is lost. It has no compression, no TLS, no authentication headers, and does not read the standard `OTEL_*` environment variables.
+A trace cannot yet be kept for how it ended, such as in an error. The OTLP exporter has one setting, the endpoint, over plaintext HTTP/2; a batch that fails or is unanswered after ten seconds is lost. It has no compression, no TLS, no authentication headers, and does not read the standard `OTEL_*` environment variables.

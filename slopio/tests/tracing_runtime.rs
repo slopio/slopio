@@ -10,6 +10,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::rc::Rc;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
 use slopio::deterministic_testing::{FakeRing, FakeRingHandle, ReadEvent, simulated_socket};
@@ -19,7 +20,8 @@ use slopio::runtime::select::select;
 use slopio::runtime::time::{Sleep, timeout};
 use slopio::runtime::{RuntimeInner, now, spawn, spawn_next, yield_now};
 use slopio::tracing::{
-    self, Batch, Collector, Context, Instrument, Level, Span, SpanData, TraceId, Value, traced,
+    self, Batch, Collector, Context, Instrument, Level, Sampling, Span, SpanData, TraceId, Value,
+    set_sampling, traced,
 };
 
 fn ms(n: u64) -> Duration {
@@ -29,6 +31,14 @@ fn ms(n: u64) -> Duration {
 fn on_runtime<F: Future>(seed: u64, f: impl FnOnce(FakeRingHandle) -> F) -> F::Output {
     let (fake, handle) = FakeRing::builder().virtual_time().seed(seed).build();
     RuntimeInner::simulated(fake).block_on::<(), _>(f(handle), |run| run())
+}
+
+/// The sampling is the process's: one test at a time.
+fn alone() -> MutexGuard<'static, ()> {
+    static ALONE: Mutex<()> = Mutex::new(());
+    let guard = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+    set_sampling(Sampling::All);
+    guard
 }
 
 // ---- What a collector was given --------------------------------------------
@@ -78,6 +88,7 @@ impl Collector for Keep {
                 trace_id: span.trace_id,
                 span: span_id,
                 remote: false,
+                sampled: true,
             };
             let Value::I64(id) = span.attributes[0].value else {
                 panic!("a span the program did not number: {}", span.name)
@@ -168,14 +179,17 @@ impl World {
     fn event(&self, here: Here) {
         self.check(here);
         let number = self.number();
-        tracing::event(Level::Info, format_args!("{number}"));
+        let level = [Level::Info, Level::Warn][self.draw(2) as usize];
+        tracing::event(level, format_args!("{number}"));
         let mut expected = self.expected.borrow_mut();
+        let sampled = here.context.is_none_or(|c| c.sampled);
         match here.span {
-            Some(span) => {
+            _ if !sampled && level == Level::Info => {}
+            Some(span) if sampled => {
                 let span = expected.get_mut(&span).unwrap();
                 span.events.push((number, now()));
             }
-            None => {
+            _ => {
                 expected.insert(number, Seen::loose(here.context, now()));
             }
         }
@@ -190,6 +204,20 @@ impl World {
         };
         span.attr("number", number as i64);
         let context = span.context();
+        let inside = Here {
+            span: Some(number),
+            context,
+        };
+        let sampled = context.unwrap().sampled;
+        match parent {
+            // The one time the setting counts.
+            None => assert_eq!(sampled, tracing::sampling() == Sampling::All),
+            Some(parent) => assert_eq!(sampled, parent.sampled),
+        }
+        if !sampled {
+            assert!(parent.is_none() || context == parent);
+            return (span, inside);
+        }
         let seen = Seen {
             context,
             parent,
@@ -198,11 +226,14 @@ impl World {
             events: Vec::new(),
         };
         self.expected.borrow_mut().insert(number, seen);
-        let inside = Here {
-            span: Some(number),
-            context,
-        };
         (span, inside)
+    }
+
+    /// The span is over, if it was kept at all.
+    fn ended(&self, here: Here) {
+        if let Some(seen) = self.expected.borrow_mut().get_mut(&here.span.unwrap()) {
+            seen.end = now();
+        }
     }
 }
 
@@ -233,8 +264,7 @@ impl Drop for End {
         }
         self.world.event(self.here);
         if self.ends_span {
-            let span = self.here.span.unwrap();
-            self.world.expected.borrow_mut().get_mut(&span).unwrap().end = now();
+            self.world.ended(self.here);
         }
         self.world.running.set(self.world.running.get() - 1);
     }
@@ -266,6 +296,11 @@ async fn step(world: &Rc<World>, here: Here, depth: u32) {
     // What a task spawned here starts from.
     let task = Here { span: None, ..here };
     let kinds = if depth == 0 { 5 } else { 13 };
+    // While spans are open. All or none: the trace ids are not the seed's.
+    if world.draw(8) == 0 {
+        let one_in = u32::from(world.draw(3) > 0);
+        set_sampling(Sampling::AtStart { one_in });
+    }
     match world.draw(kinds) {
         0 => world.event(here),
         1 => yield_now().await,
@@ -274,9 +309,8 @@ async fn step(world: &Rc<World>, here: Here, depth: u32) {
             let (span, inside) = world.open(here);
             span.in_scope(|| world.event(inside));
             world.check(here);
-            let number = inside.span.unwrap();
             drop(span);
-            world.expected.borrow_mut().get_mut(&number).unwrap().end = now();
+            world.ended(inside);
         }
         4 => {
             let socket = simulated_socket();
@@ -323,6 +357,7 @@ async fn step(world: &Rc<World>, here: Here, depth: u32) {
 }
 
 fn run(seed: u64) -> usize {
+    set_sampling(Sampling::All);
     let mut keep = Keep::default();
     keep.delay = ms(seed % 3 * 20);
     let trace = keep.trace.clone();
@@ -374,6 +409,7 @@ fn run(seed: u64) -> usize {
 
 #[test]
 fn a_random_program_is_traced_as_it_ran() {
+    let _alone = alone();
     if let Ok(seed) = std::env::var("TRACE_SEED") {
         run(seed.parse().unwrap());
         return;
@@ -401,6 +437,7 @@ fn numbered(number: i64) -> Span {
 /// The one thread runs one runtime after another, each with its collector.
 #[test]
 fn a_second_runtime_starts_from_nothing() {
+    let _alone = alone();
     for _ in 0..2 {
         let keep = Keep::default();
         let (trace, dropped) = (keep.trace.clone(), keep.dropped.clone());
@@ -425,6 +462,7 @@ fn a_second_runtime_starts_from_nothing() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn a_span_still_open_at_the_end_is_not_exported() {
+    let _alone = alone();
     let keep = Keep::default();
     let trace = keep.trace.clone();
     on_runtime(0, |_| {
@@ -440,6 +478,7 @@ fn a_span_still_open_at_the_end_is_not_exported() {
 /// What it was exporting goes with it, and the thread can export again.
 #[test]
 fn a_traced_future_can_be_dropped_halfway() {
+    let _alone = alone();
     let first = Keep::default();
     let dropped = first.dropped.clone();
     let second = Keep::default();
@@ -460,6 +499,7 @@ fn a_traced_future_can_be_dropped_halfway() {
 /// The handle of a task may be the only thing left of its span.
 #[test]
 fn a_span_can_be_a_tasks_output() {
+    let _alone = alone();
     let keep = Keep::default();
     let trace = keep.trace.clone();
     on_runtime(0, |_| {

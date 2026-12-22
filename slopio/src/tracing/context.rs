@@ -20,6 +20,9 @@ pub struct Context {
     pub span: SpanId,
     /// Read from a `traceparent`: the span is another process's.
     pub remote: bool,
+    /// The trace is kept, see [`Sampling`](super::Sampling); if not, nothing it
+    /// goes through should record it.
+    pub sampled: bool,
 }
 
 impl Context {
@@ -37,7 +40,8 @@ impl fmt::Display for Context {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let trace_id = u128::from_be_bytes(self.trace_id.to_bytes());
         let span = u64::from_be_bytes(self.span.to_bytes());
-        write!(f, "00-{trace_id:032x}-{span:016x}-01")
+        let sampled = u8::from(self.sampled);
+        write!(f, "00-{trace_id:032x}-{span:016x}-{sampled:02x}")
     }
 }
 
@@ -72,7 +76,7 @@ impl FromStr for Context {
         let version = hex(fields.next(), 2)?;
         let trace_id = hex(fields.next(), 32)?;
         let span = hex(fields.next(), 16)?;
-        hex(fields.next(), 2)?;
+        let flags = hex(fields.next(), 2)?;
         let more = fields.next().is_some();
         if version == 0xff || (version == 0 && more) || trace_id == 0 || span == 0 {
             return Err(InvalidTraceparent);
@@ -81,6 +85,7 @@ impl FromStr for Context {
             trace_id: trace_id.into(),
             span: (span as u64).into(),
             remote: true,
+            sampled: flags & 1 == 1,
         })
     }
 }
