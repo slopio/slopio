@@ -434,11 +434,10 @@ fn sleep_after_busy_pass(busy: u64, ms: u64) -> Duration {
 /// CPU time used in a pass before a sleep is armed must not come off the sleep.
 #[test]
 fn a_sleep_armed_late_in_a_pass_lasts_its_duration() {
-    // The wheel may fire up to two ticks early, whatever the pass did.
     for (busy, ms) in [(50, 100), (200, 100), (300, 1_000)] {
         let slept = sleep_after_busy_pass(busy, ms);
         assert!(
-            slept >= Duration::from_millis(ms - 20),
+            slept >= Duration::from_millis(ms),
             "{ms}ms sleep after {busy}ms of work lasted {slept:?}"
         );
     }
@@ -449,7 +448,60 @@ fn a_sleep_armed_late_in_a_pass_lasts_its_duration() {
 fn a_five_second_sleep_armed_late_in_a_pass_lasts_its_duration() {
     let slept = sleep_after_busy_pass(300, 5_000);
     assert!(
-        slept >= Duration::from_millis(4_990),
+        slept >= Duration::from_secs(5),
         "5s sleep after 300ms of work lasted {slept:?}"
+    );
+}
+
+/// While another task keeps the loop turning, a sleep armed anywhere in a tick
+/// still lasts its duration: the tick under way does not count as a whole one.
+#[test]
+fn a_sleep_is_never_early_wherever_in_a_tick_it_is_armed() {
+    use slopio::yield_now;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    main_thread(async {
+        let stop = Rc::new(Cell::new(false));
+        let spinner_stop = stop.clone();
+        let spinner = spawn(async move {
+            while !spinner_stop.get() {
+                yield_now().await;
+            }
+        });
+        for ms in [1, 10, 15, 19, 20, 35] {
+            for offset in 0..5 {
+                // Off the tick the last sleep ended on.
+                std::thread::sleep(Duration::from_millis(offset * 2));
+                let start = Instant::now();
+                Sleep::during(Duration::from_millis(ms)).await;
+                let slept = start.elapsed();
+                assert!(
+                    slept >= Duration::from_millis(ms),
+                    "{ms}ms sleep armed {offset} * 2ms into a tick lasted {slept:?}"
+                );
+            }
+        }
+        stop.set(true);
+        spinner.await;
+    });
+}
+
+/// CPU time used after a sleep is armed counts towards it: the loop must not
+/// go on to wait for the whole duration again.
+#[test]
+fn work_done_after_arming_does_not_lengthen_a_sleep() {
+    let slept = main_thread(async {
+        let start = Instant::now();
+        let sleep = spawn(async move {
+            Sleep::during(Duration::from_millis(300)).await;
+            start.elapsed()
+        });
+        spawn(async { std::thread::sleep(Duration::from_millis(250)) }).await;
+        sleep.await
+    });
+    assert!(
+        slept >= Duration::from_millis(300) && slept < Duration::from_millis(450),
+        "300ms sleep with 250ms of work in it lasted {slept:?}"
     );
 }

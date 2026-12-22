@@ -151,7 +151,7 @@ fn test_timer_at_one_second() {
 }
 
 #[test]
-fn test_multiple_timers_same_bucket() {
+fn test_multiple_timers_fired_by_one_call() {
     let mut wheel = TimeWheel::new();
     let (counter1, waker1) = make_waker();
     let (counter2, waker2) = make_waker();
@@ -163,7 +163,7 @@ fn test_multiple_timers_same_bucket() {
         .init_timer(Duration::from_millis(25), &waker2)
         .unwrap();
 
-    // Both should be in the same bucket (10ms granularity)
+    // A tick apart: 25ms is rounded up to 30.
     sleep(Duration::from_millis(35));
     wheel.tick();
 
@@ -650,19 +650,18 @@ fn test_next_deadline_exact_bucket_boundaries() {
 }
 
 #[test]
-fn test_next_deadline_multiple_same_bucket() {
+fn test_next_deadline_of_neighbouring_buckets() {
     let mut wheel = TimeWheel::new();
     let (_, waker) = make_waker();
 
-    // Multiple timers in the same bucket (20ms and 25ms both round to same 10ms bucket)
+    // 25ms and 28ms share the 30ms bucket, 20ms has its own.
     wheel.init_timer(Duration::from_millis(20), &waker).unwrap();
     wheel.init_timer(Duration::from_millis(25), &waker).unwrap();
     wheel.init_timer(Duration::from_millis(28), &waker).unwrap();
 
     let deadline = wheel.next_deadline().unwrap();
-    // All go into the bucket at offset 2 (20ms)
     assert!(
-        deadline <= Duration::from_millis(30),
+        deadline == Duration::from_millis(20),
         "Deadline should reflect the bucket, got {:?}",
         deadline
     );
@@ -764,15 +763,14 @@ impl Clock {
     }
 }
 
-// A whole-tick deadline fires on the tick that closes its 10ms window.
+// Fires on the first tick at or past its deadline.
 fn assert_fired_within_tick(fired_at: Duration, deadline: Duration) {
-    let lo = deadline - Duration::from_millis(deadline.as_millis() as u64 % 10);
     assert!(
-        fired_at >= lo,
+        fired_at >= deadline,
         "{deadline:?} timer fired early at {fired_at:?}"
     );
     assert!(
-        fired_at <= lo + Duration::from_millis(10),
+        fired_at < deadline + Duration::from_millis(10),
         "{deadline:?} timer fired late at {fired_at:?}"
     );
 }
@@ -795,13 +793,60 @@ fn test_timer_at_a_single_tick() {
 }
 
 #[test]
-fn test_timer_mid_ring_keeps_its_sub_tick_remainder() {
+fn test_timer_mid_ring_rounds_its_sub_tick_remainder_up() {
     assert_fires_at(Duration::from_millis(455));
 }
 
 #[test]
 fn test_timer_at_the_full_window() {
     assert_fires_at(MAX_DURATION);
+}
+
+/// Armed anywhere in a tick, for any length: never early, and less than a tick
+/// late. The longest one, armed late in a tick, is the furthest the wheel can
+/// be asked to reach, from every position of the minutes ring.
+#[test]
+fn test_timer_armed_within_a_tick_is_never_early() {
+    let durations = [0, 1, 9_999, 10_000, 10_001, 15_000, 990_000, 999_999]
+        .into_iter()
+        .chain([
+            1_000_000,
+            59_999_999,
+            60_000_000,
+            3_599_990_001,
+            3_600_000_000,
+        ])
+        .map(Duration::from_micros);
+    for duration in durations {
+        for minute in 0..61 {
+            for since_tick in [0, 1, 5_000, 9_999].map(Duration::from_micros) {
+                let mut wheel = TimeWheel::new();
+                let mut clock = Clock::new();
+                let (counter, waker) = make_waker();
+                // The last slot of a second and of a minute.
+                clock.advance(
+                    &mut wheel,
+                    Duration::from_millis(minute * 60_000 + 59_990) + since_tick,
+                );
+                let now = clock.origin + clock.elapsed;
+                wheel.init_timer_at(now, duration, &waker).unwrap();
+
+                clock.advance(&mut wheel, duration.saturating_sub(Duration::from_nanos(1)));
+                let early = duration > Duration::ZERO && counter.count() > 0;
+                assert!(
+                    !early,
+                    "{duration:?} armed {since_tick:?} into a tick is early"
+                );
+
+                clock.advance(&mut wheel, Duration::from_millis(10));
+                assert_eq!(
+                    counter.count(),
+                    1,
+                    "{duration:?} armed {since_tick:?} into a tick is late"
+                );
+            }
+        }
+    }
 }
 
 /// Armed from a clock that is already part-way round the ring, so the deadline
@@ -1091,7 +1136,7 @@ fn test_random_operations_match_a_model() {
                 };
                 let (counter, waker) = make_waker();
                 let id = wheel.init_timer(Duration::from_millis(ms), &waker).unwrap();
-                let deadline = wheel.ticks() + (ms / 10).saturating_sub(1);
+                let deadline = wheel.ticks() + ms.div_ceil(10).saturating_sub(1);
                 armed.push(Armed {
                     id,
                     deadline,

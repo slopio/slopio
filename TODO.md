@@ -51,17 +51,6 @@ Line numbers are as of commit 2fbf8fa. Each was reproduced on a real ring
   a caller from making a second `BorrowedBuffer` on a slot already held, or
   from releasing one, which puts the buffer under two owners. Make them
   `unsafe fn`, or hide them.
-- [ ] **Wheel sleeps fire up to two ticks early, and `docs/time.md` says the
-  opposite**. `init_timer` (`timers/wheel/mod.rs:333`) rounds
-  down to a tick, then takes one off. `docs/time.md:21` promises between `d`
-  rounded down and 10 ms after that. Shortest sleep measured while another
-  task keeps the loop turning: 10 ms asked, 0.4 ms; 19 ms, 0.23 ms; 20 ms,
-  10.4 ms; 100 ms, 90.4 ms. So `timeout(10 ms, ..)` can expire at once. An
-  idle loop hides half of it: it sleeps whole ticks from now, and 15 ms comes
-  out as 10 ms. The five-second store is exact (5.00 to 5.01 s). Round up and
-  do not take the tick off, or correct the doc. `Sleep`'s own doc promises
-  "up to 10ms late" too, and should say the duration counts from the first
-  poll.
 
 Smaller:
 

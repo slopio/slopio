@@ -1,6 +1,6 @@
 # The two timer stores, as built
 
-A record of how `slopio::timers` works as of 2026-09-24. Internals only — the
+A record of how `slopio::timers` works as of 2026-12-22. Internals only — the
 user-facing description of timers lives in `docs/time.md`.
 
 The module holds two stores that share no code, not even a constant. Each is
@@ -13,7 +13,7 @@ fixed/{mod,active_field}.rs Timers<MILLIS>, one fixed duration per store
 ```
 
 Both count in **ticks of 10 ms**. Neither reads a clock: the caller supplies
-the tick, which is what lets a simulation drive them from a clock it controls.
+the time, which is what lets a simulation drive them from a clock it controls.
 `TimeDriver` owns the conversion and drives the fixed stores off
 `TimeWheel::ticks()`, so everything armed and everything fired reads one clock.
 
@@ -122,16 +122,20 @@ the earliest deadline it holds: the loop wakes at that boundary, the cascade
 moves the timer down, and the next answer is finer. The occupied bits are exact
 — set iff the list is non-empty — so the answer never names an empty slot.
 
-**A duration of `n` ticks is served by the n-th tick**, and `init_timer` picks
-its slot one short to say so. The slot is drained by the tick that reaches it,
-so naming the n-th slot would be served by the n+1-th tick — the duration plus
-however much of the current tick had already gone when the timer was armed.
-Neither the duration itself nor a tick past it is reachable: that would need to
-know how far into the current tick we are, and the wheel is the only clock in
-the runtime, so nobody can tell it. The choice is which side to miss on, and
-the near side wins — under a load that arms timers right after a tick, which is
-when the event loop polls, the remainder is a few microseconds and a wait comes
-back on time instead of a tick late.
+**A timer is served by the first tick at or past its end.** The driver has just
+read the clock when it arms, so `init_timer_at` takes that instant: it adds the
+time gone since `last_tick` to the duration, rounds the sum up to whole ticks,
+`n`, and picks the slot `n − 1` ahead, which the n-th tick drains. A sleep is
+therefore never early, and less than a tick late. `init_timer` is the same,
+armed on the last tick. Until 2026-12-22 the duration was rounded down and the
+tick under way counted as a whole one: a sleep could end almost two ticks
+early, and `timeout(10 ms, ..)` expire at once.
+
+**The stores answer from the last tick, the driver from now.** Both
+`next_deadline`s count from `last_tick`; `TimeDriver::next_deadline` reads the
+clock and takes off what has gone since. Without that, the time a task spent on
+the CPU after arming was waited for twice. Zero means due: the loop goes round
+to tick instead of sleeping.
 
 ### Timer lifecycle
 

@@ -103,7 +103,8 @@ pub struct Sleep {
 }
 
 impl Sleep {
-    /// Sleeps for `duration`, up to 10ms late.
+    /// Sleeps for `duration`, counted from the first poll: never less, and up
+    /// to 10ms more.
     ///
     /// Two shapes are served: anything up to one hour, and 5s exactly.
     /// Anything else panics on the first poll — no store can hold it.
@@ -212,7 +213,8 @@ impl TimeDriver {
     /// pass: they are advanced first, or the CPU time the pass already used
     /// would come off the sleep. [`now`](Self::now) does not move.
     fn arm(&self, duration: Duration, waker: &Waker) -> Armed {
-        let now = self.advance_stores(self.clock.now());
+        let instant = self.clock.now();
+        let now = self.advance_stores(instant);
         match duration {
             FIXED_5S => {
                 let fixed_5s = unsafe { &mut *self.fixed_5s.get() };
@@ -220,7 +222,9 @@ impl TimeDriver {
             }
             d if d <= crate::timers::MAX_DURATION => {
                 let wheel = unsafe { &mut *self.wheel.get() };
-                let id = wheel.init_timer(d, waker).expect("within MAX_DURATION");
+                let id = wheel
+                    .init_timer_at(instant, d, waker)
+                    .expect("within MAX_DURATION");
                 Armed::Wheel(id)
             }
             d => unimplemented!(
@@ -244,15 +248,20 @@ impl TimeDriver {
         }
     }
 
-    /// The soonest any store has something to do, or None if nothing is armed.
-    /// This is what the event loop blocks on when it runs out of work.
+    /// Time from now until any store has something to do, zero if it is due, or
+    /// None if nothing is armed. This is what the event loop blocks on when it
+    /// runs out of work.
+    ///
+    /// Reads the clock: the stores count from their last tick, and the time gone
+    /// since, a long poll included, must come off the wait.
     pub fn next_deadline(&self) -> Option<Duration> {
         let wheel = unsafe { &*self.wheel.get() };
         let fixed_5s = unsafe { &*self.fixed_5s.get() };
 
-        match (wheel.next_deadline(), fixed_5s.next_deadline(wheel.ticks())) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        let from_last_tick = match (wheel.next_deadline(), fixed_5s.next_deadline(wheel.ticks())) {
+            (Some(a), Some(b)) => a.min(b),
+            (a, b) => a.or(b)?,
+        };
+        Some(from_last_tick.saturating_sub(wheel.since_last_tick(self.clock.now())))
     }
 }

@@ -3,7 +3,6 @@ use std::collections::VecDeque;
 use std::pin::pin;
 use std::sync::Arc;
 use std::task::{Context, RawWaker, RawWakerVTable, Waker};
-use std::time::Duration;
 
 use crate::io_driver::{
     BufRingSet, Endpoint, ErasedMessage, Header, IODriver, Message, PeerMessage,
@@ -235,11 +234,8 @@ impl RuntimeInner {
                                     self.io_driver.push_wakeup_timeout(delay);
                                     self.io_driver.submit_and_wait();
                                 }
-                                Some(_) => {
-                                    self.io_driver
-                                        .push_wakeup_timeout(Duration::from_millis(10));
-                                    self.io_driver.submit_and_wait();
-                                }
+                                // Due already: the next pass ticks it.
+                                Some(_) => continue,
                                 None => {
                                     self.io_driver.submit_and_wait();
                                 }

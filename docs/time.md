@@ -20,10 +20,10 @@ The trade-off is that `slopio::runtime::now()` is only as fresh as the last turn
 
 ## Resolution
 
-The clock ticks every 10 ms, and that is the resolution of every timer, whichever duration you asked for. A duration is rounded down to whole ticks, and the timer fires on the tick that closes its window, so a sleep of `d` milliseconds completes somewhere between `d` rounded down to 10 ms and 10 ms after that, plus whatever the event loop was doing at the time. In practice:
+The clock ticks every 10 ms, and that is the resolution of every timer, whichever duration you asked for. A timer fires on the first tick at or past its end, so a sleep of `d` never lasts less than `d`, and lasts up to 10 ms more, plus whatever the event loop was doing at the time. In practice:
 
-- A sleep of 1 to 9 ms fires on the next tick, anywhere from immediately to 10 ms later.
-- Sleeps under 50 ms are usable for pacing but jitter visibly. Do not assert tight bounds on them.
+- A sleep of 1 ms lasts anywhere from 1 to 11 ms, depending on where in a tick it was armed.
+- Sleeps under 50 ms are usable for pacing but jitter visibly. Do not assert a tight upper bound on them.
 - From about a second upward the 10 ms window is noise, and timers land where you asked.
 
 Timers are cooperative, like everything else in the runtime. A task that runs for 200 ms without yielding delays every timer on that thread by 200 ms.

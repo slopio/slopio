@@ -9,6 +9,7 @@ mod nodes;
 // Three levels, ms → s → min. Each period is a whole number of the finer
 // level's, so a slot cascades exactly when its window opens.
 const MS_TICK: u64 = 10;
+const TICK: Duration = Duration::from_millis(MS_TICK);
 // No spare slot: the ms level only ever holds deadlines under a second out.
 const MS_BUCKETS: usize = 100;
 // 61 and not 60: a minute-out deadline must not alias the seconds slot the
@@ -306,31 +307,48 @@ impl TimeWheel {
         }
     }
 
-    /// Arm a timer, rounded down to the enclosing 10ms tick.
-    ///
-    /// Anything past [`MAX_DURATION`] is rejected rather than truncated: the
-    /// minutes level reaches exactly one hour and has nowhere to put it.
-    ///
-    /// A slot is drained by the tick that *reaches* it, so a deadline `n` ticks
-    /// out is served by the n+1-th tick from here — the duration plus whatever
-    /// is left of the current tick. The slot is picked one short to cancel
-    /// that, which trades a wait of up to a tick too long for one up to a tick
-    /// too short. Neither is reachable without knowing how far into the current
-    /// tick we are, and the wheel is the only clock: nobody can tell it.
+    /// Time gone since the last tick, by the clock that drives
+    /// [`tick_at`](Self::tick_at).
+    #[inline]
+    pub fn since_last_tick(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.last_tick)
+    }
+
+    /// [`init_timer_at`](Self::init_timer_at) the last tick.
     pub fn init_timer(
         &mut self,
         duration: Duration,
         waker: &Waker,
     ) -> Result<usize, DurationTooLong> {
-        // Compared as a Duration, not in milliseconds: `as_millis() as u64`
+        self.init_timer_at(self.last_tick, duration, waker)
+    }
+
+    /// Arm a timer for `duration` from `now`, served by the first tick at or
+    /// past its end: never early, and less than a tick late.
+    ///
+    /// The wheel must have been brought to `now` by [`tick_at`](Self::tick_at).
+    ///
+    /// Anything past [`MAX_DURATION`] is rejected rather than truncated: the
+    /// minutes level reaches exactly one hour and has nowhere to put it.
+    pub fn init_timer_at(
+        &mut self,
+        now: Instant,
+        duration: Duration,
+        waker: &Waker,
+    ) -> Result<usize, DurationTooLong> {
+        // Compared as a Duration, not in nanoseconds: `as_nanos() as u64`
         // truncates a large enough duration into a small one that would pass.
         if duration > MAX_DURATION {
             return Err(DurationTooLong);
         }
+        let since_tick = self.since_last_tick(now);
+        debug_assert!(since_tick < TICK, "the wheel is behind `now`");
 
-        // Saturating, and `place` clamps to the current slot in turn: under one
-        // tick asks for the slot behind us, which is the one about to drain.
-        let ticks = (duration.as_millis() as u64 / MS_TICK).saturating_sub(1);
+        // A slot `n` ahead is drained by the n+1-th tick from here, so the
+        // n-th tick drains the slot one short. Saturating: nothing to wait for
+        // still waits for the next tick.
+        let nanos = (since_tick + duration).as_nanos() as u64;
+        let ticks = nanos.div_ceil(TICK.as_nanos() as u64).saturating_sub(1);
         let deadline = self.ticks + ticks;
         let id = self.nodes.alloc(waker, deadline);
         self.place(id, deadline);
@@ -355,11 +373,11 @@ impl TimeWheel {
         (i as u64 * period).saturating_sub(self.ticks % period)
     }
 
-    /// Lower bound on the time until the next timer fires, or None if no timers
-    /// are registered. Exact for the ms level; a seconds or minutes slot answers
+    /// Lower bound on the time from the last tick until the next timer fires, or
+    /// None if no timers are registered. Exact for the ms level; a seconds or minutes slot answers
     /// with when it cascades, which is never past the earliest deadline it holds.
     ///
-    /// The `+ 1` is the same offset [`init_timer`](Self::init_timer) takes off:
+    /// The `+ 1` is the same offset [`init_timer_at`](Self::init_timer_at) takes off:
     /// a slot `i` ahead is drained by the i+1-th tick, so answering `i` sends
     /// the loop back to sleep one tick short of the firing, every time.
     pub fn next_deadline(&self) -> Option<Duration> {

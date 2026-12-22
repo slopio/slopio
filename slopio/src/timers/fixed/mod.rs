@@ -274,7 +274,7 @@ impl<const MILLIS: u64> Timers<MILLIS> {
         self.drop_front(n);
     }
 
-    /// Time from `now` until [`tick`](Self::tick) has something to do, or None
+    /// Time from the tick `now` until [`tick`](Self::tick) has something to do, or None
     /// if nothing armed is still waiting.
     ///
     /// Exact rather than a bound: a cancelled entry keeps its place in the

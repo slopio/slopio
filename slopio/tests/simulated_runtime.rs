@@ -1017,3 +1017,38 @@ fn a_flow_on_a_single_shot_read_is_refused() {
         |run| run(),
     );
 }
+
+/// Virtual time shows both bounds exactly: armed part-way into a tick, a sleep
+/// is never short and ends on the first tick past its end, however idle the
+/// loop is.
+#[test]
+fn a_sleep_ends_on_the_first_tick_past_its_duration() {
+    for since_tick in [0, 1, 4, 9] {
+        for ms in [1, 10, 15, 20, 1_500, 5_000] {
+            let (fake, handle) = simulated();
+            let socket = simulated_socket();
+            handle.on_read(
+                socket.fd(),
+                ReadEvent::data(b"x").after(Duration::from_millis(since_tick)),
+            );
+            let clock = handle.clock().expect("built with virtual time");
+            let slept = RuntimeInner::simulated(fake).block_on::<(), _>(
+                async move {
+                    let (read, _) = socket_recv(&socket, vec![0u8; 1]).await;
+                    assert_eq!(read.unwrap(), 1);
+                    let start = clock.now();
+                    Sleep::during(Duration::from_millis(ms)).await;
+                    clock.now() - start
+                },
+                |run| run(),
+            );
+            let asked = Duration::from_millis(ms);
+            // The five-second store fires past its deadline, not on it.
+            let late = slept.checked_sub(asked);
+            assert!(
+                late.is_some_and(|late| late <= Duration::from_millis(10)),
+                "{ms}ms sleep armed {since_tick}ms into a tick lasted {slept:?}"
+            );
+        }
+    }
+}
