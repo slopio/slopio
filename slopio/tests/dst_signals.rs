@@ -11,14 +11,17 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use slopio::deterministic_testing::{Event, FakeRing, FakeRingHandle};
+use slopio::deterministic_testing::{Event, FakeRing, FakeRingHandle, ReadEvent, simulated_socket};
 use slopio::io_driver::operations::sockets::multi_accept::MultiAccept;
+use slopio::io_driver::operations::sockets::multi_recv::MultiRecv;
 use slopio::runtime::repeat::repeat;
 use slopio::runtime::select::{SelectResult, select};
 use slopio::runtime::signals::{Signal, request_shutdown, signals};
 use slopio::runtime::time::Sleep;
 use slopio::runtime::{RuntimeInner, spawn};
 use slopio::streams::StreamExt;
+
+slopio::define_buf_ring!(SignalRing, bgid = 0, buffer_size = 64, ring_size = 4);
 
 fn ring(seed: u64) -> (FakeRing, FakeRingHandle) {
     ring_taking(seed, &[])
@@ -287,32 +290,85 @@ fn an_accept_loop_in_the_root_ends_on_sigterm() {
     assert_eq!(ended_at, secs(2));
 }
 
-/// The same loop in a spawned task is never polled again once it waits for a
-/// connection: the flag wakes nobody, so it misses `SIGTERM`. Pins the bug
-/// "The shutdown flag wakes nobody" in `TODO.md`; flip the assertion once it is
-/// fixed.
+/// An accept loop in a task of its own, and when it ended, if within 10 s.
+async fn spawned_accept_loop_ends_at(
+    clock: Rc<slopio::deterministic_testing::VirtualClock>,
+) -> Option<Duration> {
+    let server = spawn(async move {
+        let mut listener = MultiAccept::new(0).expect("bind");
+        while let Some(conn) = listener.next().await {
+            drop(conn);
+        }
+        clock.elapsed()
+    });
+    match select(server, Sleep::during(secs(10))).await {
+        SelectResult::First(ended_at) => Some(ended_at),
+        SelectResult::Second(()) => None,
+    }
+}
+
+/// The same loop in a spawned task, which nothing polls while it waits for a
+/// connection: the flag has to wake it.
 #[test]
-fn an_accept_loop_in_a_spawned_task_misses_sigterm() {
+fn an_accept_loop_in_a_spawned_task_ends_on_sigterm() {
     let (fake, handle) = ring(0);
+    let clock = handle.clock().unwrap();
     handle.signal_after(Signal::Term, secs(2));
 
-    let ended = run(fake, async move {
-        let server = spawn(async {
-            let mut listener = MultiAccept::new(0).expect("bind");
-            while let Some(conn) = listener.next().await {
-                drop(conn);
-            }
-        });
-        match select(server, Sleep::during(secs(10))).await {
-            SelectResult::First(()) => true,
-            SelectResult::Second(()) => false,
-        }
+    let ended_at = run(fake, spawned_accept_loop_ends_at(clock));
+
+    assert_eq!(ended_at, Some(secs(2)));
+}
+
+/// A handler that asks for the shutdown itself wakes the loop just the same.
+#[test]
+fn request_shutdown_ends_an_accept_loop_in_a_spawned_task() {
+    let (fake, handle) = ring(0);
+    let clock = handle.clock().unwrap();
+
+    let ended_at = run(fake, async move {
+        drop(spawn(async {
+            Sleep::during(secs(3)).await;
+            request_shutdown();
+        }));
+        spawned_accept_loop_ends_at(clock).await
     });
 
-    assert!(
-        !ended,
-        "the accept loop ended: the shutdown flag now wakes it"
+    assert_eq!(ended_at, Some(secs(3)));
+}
+
+/// The flag wakes the receives too, which do not watch it: one parked when it
+/// goes up still gets what the peer sends later, so a connection can finish.
+#[test]
+fn a_parked_receive_outlives_sigterm() {
+    let (fake, handle) = ring(0);
+    let clock = handle.clock().unwrap();
+    let socket = simulated_socket();
+    handle.signal_after(Signal::Term, secs(1));
+    handle.on_multishot_read(
+        socket.fd(),
+        [
+            ReadEvent::data(b"late").after(secs(3)),
+            ReadEvent::Eof.into(),
+        ],
     );
+
+    let (got, at, end) = RuntimeInner::simulated(fake).block_on::<SignalRing, _>(
+        async move {
+            spawn(async move {
+                let mut recv = MultiRecv::<SignalRing>::new(socket);
+                let got = recv.next().await.expect("a chunk").expect("no error");
+                let at = clock.elapsed();
+                let end = recv.next().await.is_none();
+                (got.as_ref().to_vec(), at, end)
+            })
+            .await
+        },
+        |run| run(),
+    );
+
+    assert_eq!((got.as_slice(), at, end), (&b"late"[..], secs(3), true));
+    assert_eq!(posted(&handle), [(secs(1), Signal::Term)]);
 }
 
 // --- The scenario ---

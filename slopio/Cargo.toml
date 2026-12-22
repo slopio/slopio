@@ -163,3 +163,8 @@ required-features = ["simulation"]
 [[test]]
 name = "os_signals_test"
 harness = false
+
+# The same, and it ends on the one `SIGTERM` it sends itself.
+[[test]]
+name = "os_shutdown_test"
+harness = false

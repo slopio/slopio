@@ -96,7 +96,7 @@ Line numbers are as of commit 2fbf8fa. Each was reproduced on a real ring
   `multishot_rearm.rs` (simulated, TCP only: the simulated ring writes no
   `recvmsg` header), `multi_recv_test.rs` and `udp_test.rs` (real ring); not
   run under Miri here.
-- [ ] **The shutdown flag wakes nobody.** A `SIGTERM` with no `Signals`
+- [x] **The shutdown flag wakes nobody.** A `SIGTERM` with no `Signals`
   stream only sets `shutting_down` (`IODriver::deliver_os_signal`). A `MultiAccept` in the root future
   sees it because the root is polled on every turn (exit 0.4 ms after
   `SIGTERM`); the same accept loop in a spawned task that the root awaits is
@@ -104,8 +104,9 @@ Line numbers are as of commit 2fbf8fa. Each was reproduced on a real ring
   process with code 1 thirty seconds later. Wake what waits on the flag: the
   parked multishot accepts at least, their wakers are in the slab. Goes with
   "Graceful shutdown" in `docs/future-work.md`.
-  Reproduced deterministically by `an_accept_loop_in_a_spawned_task_misses_sigterm`
-  (`tests/dst_signals.rs`), which asserts the bug; flip it with the fix.
+  Done: `IODriver::request_shutdown` wakes every multishot in the slab once,
+  as the flag goes up. A receive parks again; an accept cancels and ends.
+  Tests in `dst_signals.rs`, and `os_shutdown_test.rs` on a real kernel.
 - [x] **The signal watchdog kills a process that shut down cleanly.** The
   stop deadline (`topology/signals.rs`) now checks a flag `Topology::run`
   raises once every worker has returned. Not covered by a test: it takes 30 s.

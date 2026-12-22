@@ -833,8 +833,18 @@ impl IODriver {
     }
 
     /// Ask every loop on this worker that watches the shutdown flag to stop.
+    ///
+    /// A multishot accept watches it too, but only looks when polled, and in a
+    /// task of its own nothing polls it until a connection comes: wake what
+    /// waits on a multishot. A receive is woken for nothing and parks again.
     pub(crate) fn request_shutdown(&self) {
-        self.shutting_down.replace(true);
+        if self.shutting_down.replace(true) {
+            return;
+        }
+        let slab = unsafe { &*self.multishot_slab.get() };
+        for (_, op) in slab.0.iter() {
+            op.wake();
+        }
     }
 
     /// Hand an OS signal to this worker's `Signals` stream, or apply the

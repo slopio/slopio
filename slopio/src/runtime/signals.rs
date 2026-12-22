@@ -8,8 +8,11 @@
 //! captures.
 //!
 //! A worker with no `Signals` stream gets the default: `SIGTERM` and `SIGINT`
-//! raise the shutdown flag that [`repeat`](super::repeat::repeat) and
-//! [`retry`](super::retry::retry) watch, and other signals are dropped. Once a
+//! raise the shutdown flag that [`repeat`](super::repeat::repeat),
+//! [`retry`](super::retry::retry) and
+//! [`MultiAccept`](crate::net::MultiAccept) watch, and other signals are
+//! dropped. The flag wakes the accepts, which end at once; the other two see it
+//! at their next turn. Once a
 //! worker subscribes, the runtime takes no action of its own: the handler
 //! decides, and calls [`request_shutdown`] when it wants the default back.
 //!
