@@ -52,6 +52,10 @@ All series are known at compile time, so a metric is an array and counting is an
 
 Memory is the product of the labels' values, 8 bytes each for a counter or a histogram and 16 for a gauge, on every worker. A series of a histogram takes 840 more once used. A metric of more than 4096 series does not compile.
 
+## Exporting them
+
+`OtlpCollector` in slopio-h2 sends them with the [spans](telemetry.md), on the same connection: all that the worker counted since it started, every ten seconds and once more as it stops. What counts is the last one received, so a lost one leaves a gap in a curve and no error in a total. Workers send in turn, each under its own `service.instance.id`, for the backend to add up. This needs the `tracing` feature, whose collector it is.
+
 ## What is not there yet
 
-The export over OTLP: metrics can only be read from the program.
+A histogram only takes durations.

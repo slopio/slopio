@@ -781,6 +781,54 @@ mod exporting {
         WORKER.with_borrow(|w| assert!(!w.exporting && w.ended.is_empty()));
     }
 
+    /// When it was given metrics, and the spans before each.
+    struct Metrics {
+        given: Rc<RefCell<Vec<(Duration, usize)>>>,
+        started: std::time::SystemTime,
+        spans: usize,
+    }
+
+    impl Collector for Metrics {
+        async fn export(&mut self, batch: &Batch) {
+            self.spans += batch.spans().count();
+        }
+
+        fn metrics_every(&self) -> Option<Duration> {
+            Some(Duration::from_secs(10))
+        }
+
+        async fn export_metrics(&mut self) {
+            let at = crate::runtime::now().duration_since(self.started).unwrap();
+            self.given.borrow_mut().push((at, self.spans));
+        }
+    }
+
+    #[test]
+    fn metrics_are_asked_for_at_intervals_and_at_the_end() {
+        let given = Rc::new(RefCell::new(Vec::new()));
+        let seen = given.clone();
+        simulated(async {
+            let metrics = Metrics {
+                given,
+                started: crate::runtime::now(),
+                spans: 0,
+            };
+            let root = async {
+                // Spans all along do not put it off.
+                for _ in 0..300 {
+                    drop(Span::new("s", Level::Info));
+                    Sleep::during(Duration::from_millis(100)).await;
+                }
+                drop(Span::new("last", Level::Info));
+            };
+            traced(metrics, root).await;
+        });
+        let seen = seen.take();
+        let at: Vec<_> = seen.iter().map(|(at, _)| at.as_secs()).collect();
+        assert_eq!(at, [6, 16, 26, 30]);
+        assert_eq!(seen[3].1, 301, "the last ones come first");
+    }
+
     struct Stuck(Rc<Cell<bool>>);
 
     impl Collector for Stuck {

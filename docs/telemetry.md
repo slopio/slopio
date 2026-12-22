@@ -93,6 +93,8 @@ Kept traces are a sample: they do not count requests.
 
 `Collector::export` is given a `Batch`: `spans()`, `events()` for those outside any span, and `dropped()`. Dynamic text belongs to its span, so it is read through it, `span.str(text)`, and cannot be kept past the batch. What the collector and the tasks it spawns record is ignored: it would feed itself forever.
 
+One that takes [metrics](metrics.md) too says how often in `metrics_every`, and is then called on `export_metrics`.
+
 When the root future returns, the worker waits up to five seconds for the last spans to be exported. A span still open then, in a task left running, is not exported.
 
 ## Cost

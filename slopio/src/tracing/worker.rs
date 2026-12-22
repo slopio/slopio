@@ -6,13 +6,15 @@
 #![allow(clippy::vec_box)]
 
 use std::cell::RefCell;
-use std::future::poll_fn;
+use std::future::{pending, poll_fn};
 use std::marker::PhantomData;
+use std::pin::pin;
 use std::task::{Poll, Waker};
 use std::time::{Duration, SystemTime};
 
 use crate::runtime::TIME_DRIVER;
-use crate::runtime::time::timeout;
+use crate::runtime::select::{SelectResult, select};
+use crate::runtime::time::{Sleep, timeout};
 use crate::task::Handle;
 
 use super::collector::Collector;
@@ -153,7 +155,8 @@ impl Worker {
     }
 }
 
-/// Run `root`, exporting this thread's spans through `collector`.
+/// Run `root`, exporting this thread's spans through `collector`, and its metrics
+/// if it takes them.
 ///
 /// Meant for the runtime's root future: once it is over, waits up to five
 /// seconds for what already ended to be exported. Panics if the thread's spans
@@ -162,8 +165,20 @@ pub async fn traced<C: Collector + 'static, F: Future>(mut collector: C, root: F
     let exporter = Exporter::install();
     let mut export = KillOnDrop(Some(in_task(Place::Muted, || {
         crate::spawn(async move {
-            while let Some(batch) = next_batch().await {
-                collector.export(&batch).await;
+            let every = collector.metrics_every();
+            let mut due = pin!(elapsed(every.map(first_delay)));
+            loop {
+                match select(due.as_mut(), next_batch()).await {
+                    SelectResult::First(()) => {
+                        collector.export_metrics().await;
+                        due.set(elapsed(every));
+                    }
+                    SelectResult::Second(Some(batch)) => collector.export(&batch).await,
+                    SelectResult::Second(None) => break,
+                }
+            }
+            if every.is_some() {
+                collector.export_metrics().await;
             }
         })
     })));
@@ -176,6 +191,20 @@ pub async fn traced<C: Collector + 'static, F: Future>(mut collector: C, root: F
         crate::yield_now().await;
     }
     output
+}
+
+async fn elapsed(delay: Option<Duration>) {
+    match delay {
+        Some(delay) => Sleep::during(delay).await,
+        None => pending().await,
+    }
+}
+
+/// Workers start together: each takes its own moment within the interval, the
+/// golden ratio keeping any number of them apart.
+fn first_delay(every: Duration) -> Duration {
+    let worker = super::thread_id().unwrap_or(0);
+    every.mul_f64(((worker + 1) as f64 * 0.618_034).fract())
 }
 
 /// The export of a [`traced`] dropped halfway: nothing would wake it again, nor
