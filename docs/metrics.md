@@ -2,6 +2,8 @@
 
 Counters, gauges and histograms, one set per worker. A trace tells why one request was slow; a metric counts them all, which [sampled](telemetry.md#keeping-fewer-traces) traces cannot.
 
+They come with the `tracing` feature. Without it the declarations and the calls still compile, to nothing: no number is kept, nothing is allocated, and `slopio::metrics::current()` is empty. `slopio::metrics::ENABLED` tells which, to skip what only serves a metric, such as reading the clock.
+
 ## Declaring them
 
 A label is an enum, and metrics are declared together:
@@ -54,7 +56,7 @@ Memory is the product of the labels' values, 8 bytes each for a counter or a his
 
 ## Exporting them
 
-`OtlpCollector` in slopio-h2 sends them with the [spans](telemetry.md), on the same connection: all that the worker counted since it started, every ten seconds and once more as it stops. What counts is the last one received, so a lost one leaves a gap in a curve and no error in a total. Workers send in turn, each under its own `service.instance.id`, for the backend to add up. This needs the `tracing` feature, whose collector it is.
+`OtlpCollector` in slopio-h2 sends them with the [spans](telemetry.md), on the same connection: all that the worker counted since it started, every ten seconds and once more as it stops. What counts is the last one received, so a lost one leaves a gap in a curve and no error in a total. Workers send in turn, each under its own `service.instance.id`, for the backend to add up.
 
 ## What is not there yet
 

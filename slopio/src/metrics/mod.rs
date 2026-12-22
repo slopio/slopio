@@ -23,11 +23,13 @@
 //!
 //! HTTP.open.add(1);
 //! HTTP.requests.add(1, Route::Users, Outcome::Served);
+//! # if slopio::metrics::ENABLED {
 //! assert_eq!(
 //!     slopio::metrics::current().to_string(),
 //!     "http.server.requests{http.route=\"/users/{id}\",outcome=\"served\"} 1\n\
 //!      http.server.connections 1\n"
 //! );
+//! # }
 //! ```
 //!
 //! What a label takes is checked:
@@ -42,21 +44,31 @@
 //!
 //! A worker's struct is made when it first uses it, and lives as long as the
 //! process: that is what lets a plain reference to it be handed out.
+//!
+//! Without the `tracing` feature all of this is still there to call, and
+//! compiles to nothing: see [`ENABLED`].
 
 #![forbid(unsafe_code)]
 
+mod cells;
 mod histogram;
 mod instrument;
 mod label;
 mod macros;
+#[cfg(all(test, not(feature = "tracing")))]
+mod off;
 mod read;
-#[cfg(test)]
+#[cfg(all(test, feature = "tracing"))]
 mod tests;
 
 pub use histogram::{Distribution, Histogram};
 pub use instrument::{Counter, Gauge, MAX_SERIES};
 pub use label::{Label, Labels};
 pub use read::{Current, Metric, Point, Value, current, read};
+
+/// Whether anything is counted: with the `tracing` feature only. To skip what
+/// only serves a metric, such as reading the clock.
+pub const ENABLED: bool = cfg!(feature = "tracing");
 
 #[doc(hidden)]
 pub mod private {

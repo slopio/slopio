@@ -75,19 +75,12 @@ macro_rules! metrics {
         impl $crate::metrics::private::Group for $group {
             #[inline]
             fn local() -> &'static Self {
-                ::std::thread_local! {
-                    static LOCAL: &'static $group = $crate::metrics::private::register(
-                        ::std::boxed::Box::new(const {
-                            $group {
-                                $($metric: $crate::metrics::$kind::new(
-                                    $name,
-                                    &[$($($crate::metrics!(@key $key)),+)?],
-                                ),)+
-                            }
-                        }),
-                    );
-                }
-                LOCAL.with(|local| *local)
+                $crate::__local_metrics!($group, $group {
+                    $($metric: $crate::metrics::$kind::new(
+                        $name,
+                        &[$($($crate::metrics!(@key $key)),+)?],
+                    ),)+
+                })
             }
 
             fn each(&self, f: &mut dyn FnMut(&dyn $crate::metrics::private::Instrument)) {
@@ -106,4 +99,29 @@ macro_rules! metrics {
     };
     (@key $key:ident) => { ::std::stringify!($key) };
     (@key $key:literal) => { $key };
+}
+
+/// This thread's own struct, made when first asked for.
+#[cfg(feature = "tracing")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __local_metrics {
+    ($group:ident, $new:expr) => {{
+        ::std::thread_local! {
+            static LOCAL: &'static $group =
+                $crate::metrics::private::register(::std::boxed::Box::new(const { $new }));
+        }
+        LOCAL.with(|local| *local)
+    }};
+}
+
+/// Holding nothing, one is enough for all threads. Chosen here and not in
+/// `metrics!`, where the features would be those of the crate that calls it.
+#[cfg(not(feature = "tracing"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __local_metrics {
+    ($group:ident, $new:expr) => {
+        const { &$new }
+    };
 }

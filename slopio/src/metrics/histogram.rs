@@ -5,6 +5,7 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::time::Duration;
 
+use super::cells::Cells;
 use super::instrument::check;
 use super::label::{Label, Labels, series};
 use super::read::{Instrument, Value};
@@ -26,7 +27,7 @@ pub struct Histogram<L, const N: usize> {
     name: &'static str,
     keys: &'static [&'static str],
     /// A hundred times a counter: allocated when first used.
-    series: [OnceCell<Box<Buckets>>; N],
+    series: Cells<OnceCell<Box<Buckets>>, N>,
     _labels: PhantomData<fn(L)>,
 }
 
@@ -67,14 +68,17 @@ impl<L: Labels, const N: usize> Histogram<L, N> {
         Self {
             name,
             keys,
-            series: [const { OnceCell::new() }; N],
+            series: Cells::new([const { OnceCell::new() }; N]),
             _labels: PhantomData,
         }
     }
 
     #[inline]
     fn record_in(&self, series: usize, took: Duration) {
-        let buckets = self.series[series].get_or_init(|| {
+        let Some(cell) = self.series.get(series) else {
+            return;
+        };
+        let buckets = cell.get_or_init(|| {
             Box::new(Buckets {
                 counts: [const { Cell::new(0) }; BUCKETS],
                 seconds: Cell::new(0.0),
@@ -119,7 +123,7 @@ impl<L: Labels, const N: usize> Instrument for Histogram<L, N> {
     }
 
     fn value(&self, series: usize) -> Option<Value<'_>> {
-        let buckets = self.series[series].get()?;
+        let buckets = self.series.get(series)?.get()?;
         Some(Value::Histogram(Distribution(buckets)))
     }
 
@@ -192,7 +196,7 @@ impl fmt::Display for Distribution<'_> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tracing"))]
 mod tests {
     use super::*;
 

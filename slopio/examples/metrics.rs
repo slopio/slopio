@@ -1,7 +1,7 @@
 //! TCP server that counts what it is asked, each worker printing its own
 //! numbers every five seconds once it has any.
 //!
-//! cargo run --release -p slopio --example metrics -- 8080
+//! cargo run --release -p slopio --features tracing --example metrics -- 8080
 //! echo hello | nc -N 127.0.0.1 8080
 //! echo fail  | nc -N 127.0.0.1 8080
 

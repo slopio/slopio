@@ -3,6 +3,7 @@
 use std::cell::Cell;
 use std::marker::PhantomData;
 
+use super::cells::Cells;
 use super::label::{Label, Labels, distinct, series};
 use super::read::{Instrument, Value};
 
@@ -22,7 +23,7 @@ pub(super) const fn check<L: Labels, const N: usize>(keys: &[&str]) {
 pub struct Counter<L, const N: usize> {
     name: &'static str,
     keys: &'static [&'static str],
-    series: [Cell<u64>; N],
+    series: Cells<Cell<u64>, N>,
     _labels: PhantomData<fn(L)>,
 }
 
@@ -33,7 +34,7 @@ pub struct Gauge<L, const N: usize> {
     name: &'static str,
     keys: &'static [&'static str],
     /// `None` until first used: 0 is a value like another.
-    series: [Cell<Option<i64>>; N],
+    series: Cells<Cell<Option<i64>>, N>,
     _labels: PhantomData<fn(L)>,
 }
 
@@ -43,15 +44,16 @@ impl<L: Labels, const N: usize> Counter<L, N> {
         Self {
             name,
             keys,
-            series: [const { Cell::new(0) }; N],
+            series: Cells::new([const { Cell::new(0) }; N]),
             _labels: PhantomData,
         }
     }
 
     #[inline]
     fn add_to(&self, series: usize, n: u64) {
-        let count = &self.series[series];
-        count.set(count.get().wrapping_add(n));
+        if let Some(count) = self.series.get(series) {
+            count.set(count.get().wrapping_add(n));
+        }
     }
 }
 
@@ -61,15 +63,16 @@ impl<L: Labels, const N: usize> Gauge<L, N> {
         Self {
             name,
             keys,
-            series: [const { Cell::new(None) }; N],
+            series: Cells::new([const { Cell::new(None) }; N]),
             _labels: PhantomData,
         }
     }
 
     #[inline]
     fn add_to(&self, series: usize, n: i64) {
-        let value = &self.series[series];
-        value.set(Some(value.get().unwrap_or(0).wrapping_add(n)));
+        if let Some(value) = self.series.get(series) {
+            value.set(Some(value.get().unwrap_or(0).wrapping_add(n)));
+        }
     }
 }
 
@@ -91,7 +94,9 @@ macro_rules! record {
 
             #[inline]
             pub fn set(&self, value: i64 $(, $arg: $label)*) {
-                self.series[series!($($label $arg)*)].set(Some(value));
+                if let Some(cell) = self.series.get(series!($($label $arg)*)) {
+                    cell.set(Some(value));
+                }
             }
         }
     };
@@ -117,7 +122,7 @@ impl<L: Labels, const N: usize> Instrument for Counter<L, N> {
     }
 
     fn value(&self, series: usize) -> Option<Value<'_>> {
-        let count = self.series[series].get();
+        let count = self.series.get(series)?.get();
         (count > 0).then_some(Value::Counter(count))
     }
 
@@ -140,7 +145,7 @@ impl<L: Labels, const N: usize> Instrument for Gauge<L, N> {
     }
 
     fn value(&self, series: usize) -> Option<Value<'_>> {
-        self.series[series].get().map(Value::Gauge)
+        self.series.get(series)?.get().map(Value::Gauge)
     }
 
     fn label(&self, series: usize, position: usize) -> &'static str {

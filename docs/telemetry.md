@@ -8,8 +8,8 @@ Telemetry is a Cargo feature. With it on, `main_thread_with` and `thread_per_cor
 
 | Feature | What you get |
 |---------|--------------|
-| none | No spans, no events. The macros compile to nothing. |
-| `tracing` | Spans and events, printed to stderr as they end. |
+| none | No spans, no events, no [metrics](metrics.md). The macros compile to nothing. |
+| `tracing` | Spans and events, printed to stderr as they end. Metrics, for the program to read. |
 | `tracing` + `local_debug_collector` | `LocalDebugCollector`: spans and events written as JSONL files, one file per worker, rotated by size and age, capped on disk. For reading traces locally without a backend. |
 | `otlp` on slopio-h2 | `OtlpCollector`: spans exported over OTLP/gRPC to a backend such as Tempo or Jaeger. It lives in slopio-h2 because it needs an HTTP/2 client. |
 

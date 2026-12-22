@@ -32,6 +32,10 @@ jobs:
         run: |
           sudo prlimit --pid $$ --memlock=unlimited:unlimited
           cargo test --workspace --no-fail-fast
+      - name: Test with tracing and metrics
+        run: |
+          sudo prlimit --pid $$ --memlock=unlimited:unlimited
+          cargo test -p slopio --features tracing,local_debug_collector,simulation --no-fail-fast
       - name: Test simulated suites
         run: just test-sim --no-fail-fast
 
