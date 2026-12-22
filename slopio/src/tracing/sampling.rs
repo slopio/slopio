@@ -3,7 +3,9 @@
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
+use super::context::Context;
 use super::data::TraceId;
+use super::worker::WORKER;
 
 /// Which of the traces started here are kept. One joined from a caller that
 /// keeps it is kept here too; one its caller does not keep is not, except by
@@ -68,6 +70,21 @@ pub fn sampling() -> Sampling {
             one_in,
             slower_than,
         },
+    }
+}
+
+/// From how long the current trace is slow, in place of what
+/// [`Sampling::AtEnd`] says of all of them: for a route known to take longer, or
+/// less. `Duration::MAX` for never.
+///
+/// Holds for all this worker records of the trace; the last call wins. Nothing
+/// outside a trace, or if it is kept already.
+pub fn set_slower_than(slower_than: Duration) {
+    if let Some(context) = Context::current().filter(|c| !c.sampled) {
+        let _ = WORKER.try_with(|w| {
+            let held = &mut w.borrow_mut().held;
+            held.set_slower_than(context.trace_id, slower_than);
+        });
     }
 }
 

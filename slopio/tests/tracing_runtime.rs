@@ -212,6 +212,11 @@ impl World {
 
     fn event(&self, here: Here) {
         self.check(here);
+        if self.draw(10) == 0 {
+            let slower_than = [ms(0), ms(100), Duration::MAX][self.draw(3) as usize];
+            tracing::set_slower_than(slower_than);
+            self.with_hold(here.context, |hold| hold.slower_than = slower_than);
+        }
         let number = self.number();
         let warns = self.draw(6) == 0;
         let level = if warns { Level::Warn } else { Level::Info };

@@ -64,7 +64,7 @@ struct Trace {
     open: u32,
     /// The span that started it here, while open.
     first: Option<(SpanId, SystemTime)>,
-    /// The setting it started with.
+    /// The setting it started with, until told otherwise.
     slower_than: Duration,
     records: Vec<Box<SpanData>>,
     bytes: usize,
@@ -85,6 +85,14 @@ impl Held {
         self.traces
             .as_ref()
             .is_some_and(|t| t.contains_key(&trace_id))
+    }
+
+    /// Nothing for a trace not held, or already decided on.
+    pub(super) fn set_slower_than(&mut self, trace_id: TraceId, slower_than: Duration) {
+        let trace = self.traces.as_mut().and_then(|t| t.get_mut(&trace_id));
+        if let Some(trace) = trace {
+            trace.slower_than = slower_than;
+        }
     }
 
     /// A span opens in a trace not kept from its start. `None` if it is not to

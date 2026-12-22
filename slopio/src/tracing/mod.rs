@@ -57,7 +57,7 @@ pub use context::{Context, InvalidTraceparent};
 pub(crate) use context::{Place, in_task};
 pub use data::{Event, KeyValue, SpanData, SpanId, SpanKind, Status, Str, TraceId, Value};
 pub use level::{Level, STATIC_MAX_LEVEL, level_enabled};
-pub use sampling::{Sampling, sampling, set_sampling};
+pub use sampling::{Sampling, sampling, set_sampling, set_slower_than};
 pub use span::{
     Instrument, Instrumented, Span, attr, attr_str, event, event_with, set_error, set_ok,
 };

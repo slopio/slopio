@@ -607,6 +607,34 @@ fn a_held_trace_goes_whole_or_not_at_all() {
 }
 
 #[test]
+fn a_trace_can_be_given_its_own_idea_of_slow() {
+    use std::time::Duration;
+
+    let exporter = Exporter::install();
+    let request = |caller| {
+        Span::under(caller, "request", Level::Info).in_scope(|| {
+            // From a span further in, as a router would.
+            Span::new("route", Level::Info).in_scope(|| {
+                let slower_than = match sampling() {
+                    s if s == at_end(Duration::ZERO) => Duration::MAX,
+                    _ => Duration::ZERO,
+                };
+                set_slower_than(slower_than);
+            });
+        });
+        exporter.try_next().map_or(0, |b| b.spans().count())
+    };
+    let _alone = sampling_alone(at_end(Duration::MAX));
+    assert_eq!(request(unsampled_caller(1)), 2);
+    set_sampling(at_end(Duration::ZERO));
+    assert_eq!(request(unsampled_caller(2)), 0);
+    // Not held: nothing to set, and nothing recorded.
+    set_sampling(Sampling::All);
+    assert_eq!(request(unsampled_caller(3)), 0);
+    set_slower_than(Duration::ZERO);
+}
+
+#[test]
 fn an_error_with_no_room_left_still_keeps_the_trace() {
     let _alone = sampling_alone(at_end(std::time::Duration::MAX));
     let exporter = Exporter::install();

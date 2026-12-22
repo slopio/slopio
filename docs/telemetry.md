@@ -75,6 +75,14 @@ tracing::set_sampling(Sampling::AtEnd {
 
 One in 100 is kept from its start, as above. The others are recorded in memory, and exported if a warning, an error or a `set_error` is recorded in them, or if they last 500 ms or more; `Duration::MAX` leaves slowness out. This is decided when the last of their open spans ends, or as soon as a span ends with the answer known. Otherwise they are forgotten. A detached task whose spans are still open delays the decision, and one that opens more later follows it.
 
+What is slow depends on the route. Once it is known, a handler can say so for the current trace:
+
+```rust
+tracing::set_slower_than(Duration::from_secs(10));
+```
+
+`Duration::MAX` is for a stream or a long poll, never slow. Say it early: a trace already found slow by the general setting stays kept.
+
 - **Each worker of each service decides for its own part.** An error in one does not bring back what the others recorded. The services called while a trace is undecided are told it is not kept: with `AtEnd` too, they judge their own part.
 - **The first span should be the request, not the connection.** What it holds is undecided for as long as it is open, and a connection open for long makes everything on it slow.
 - **It costs as much as recording everything**, less the export. Per worker, 8 MiB of ended spans wait for a decision, and one trace takes no more than what is left for the others. What finds no room is counted as lost if its trace is kept.
