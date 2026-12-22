@@ -60,7 +60,7 @@ By default every trace is kept. `Sampling::AtStart` chooses as a trace starts, a
 tracing::set_sampling(Sampling::AtStart { one_in: 100 });
 ```
 
-It can be called at any time, from any thread, on a signal or from an admin route for instance. Traces already started stay as they were chosen; `tracing::sampling()` is what to put back afterwards. A trace joined through `Span::under` follows its caller.
+It can be called at any time, from any thread, on a signal or from an admin route for instance. The `sampling` example reads it again from a file on `SIGHUP`. Traces already started stay as they were chosen; `tracing::sampling()` is what to put back afterwards. A trace joined through `Span::under` follows its caller.
 
 A trace that is not kept records nothing and passes its `Context` on. Its `warn!` and `error!` are still exported, on their own, with its trace id. An error only told through `set_error` is not.
 

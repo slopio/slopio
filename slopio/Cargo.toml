@@ -64,6 +64,10 @@ rand = "0.8"
 name = "buf_rings"
 harness = false
 
+[[example]]
+name = "sampling"
+required-features = ["tracing"]
+
 # Skipped outright without the feature, rather than compiled to an empty binary:
 # `cargo test` then says nothing about them instead of reporting "0 passed, ok".
 [[test]]
