@@ -38,7 +38,7 @@ macro_rules! label {
 }
 
 /// Declare metrics: a struct each worker has its own of, and the static that
-/// reaches it. See the [module](crate::metrics).
+/// reaches it. See the [module](mod@crate::metrics).
 ///
 /// Each is a `Counter`, a `Gauge` or a `Histogram`, with up to four labels in brackets, whose
 /// keys are names, or strings for those with a dot. Their values multiply:

@@ -21,7 +21,6 @@ pub(crate) struct CQEData {
 pub(crate) enum Event {
     SingleShot(CQEData),
     MultiShot(CQEData),
-    /// Fire-and-forget: the slot goes back either way, so no result is carried.
     /// MSG_RING delivered by another worker. Carries no slab entry: `payload`
     /// is the 62-bit `user_data` field and `data` the CQE `res`.
     PeerMessage {

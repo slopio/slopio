@@ -30,7 +30,7 @@ pub struct BufRingProvider {
 /// Build this spec's ring, registering it with whichever backend the driver is
 /// on.
 ///
-/// The branch lives here rather than in [`define_buf_ring!`] because the macro
+/// The branch lives here rather than in [`define_buf_ring!`](crate::define_buf_ring) because the macro
 /// expands into the caller's crate, where a `cfg` on *this* crate's features
 /// would mean nothing. `provider` is ignored unless the ring is simulated.
 pub fn install_buf_ring<

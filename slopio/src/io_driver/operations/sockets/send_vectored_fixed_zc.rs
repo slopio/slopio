@@ -29,7 +29,7 @@ const _: () = assert!(
 
 /// Zero-copy gather send from pre-registered buffers: one submission for every
 /// chunk, no per-request page pinning. All chunks must come from the same
-/// [`FixedSendBufPool`]; at most `IOV_MAX` non-empty ones per call. Resolves on
+/// [`FixedSendBufPool`](crate::io_driver::FixedSendBufPool); at most `IOV_MAX` non-empty ones per call. Resolves on
 /// the zero-copy notification, so slots go back to the pool only once the
 /// kernel is done. See [`send_vectored_fixed_all_zc`] to cover more chunks or
 /// retry a short send.

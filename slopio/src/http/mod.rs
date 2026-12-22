@@ -1,4 +1,4 @@
-//! HTTP types for the runtime: the `http` crate's API, on [`slopio::bytes::Bytes`].
+//! HTTP types for the runtime: the `http` crate's API, on [`Bytes`](crate::bytes::Bytes).
 //!
 //! Requests, responses, header maps, URIs, methods and status codes look and
 //! behave like their `http` 1.x counterparts. Header values and URIs can share

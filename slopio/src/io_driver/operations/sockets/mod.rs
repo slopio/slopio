@@ -159,7 +159,7 @@ impl SocketWrapper {
 
     /// Zero-copy gather send from pre-registered buffers: one submission for
     /// every chunk, and no per-request page pinning. All chunks must come from
-    /// the same [`FixedSendBufPool`].
+    /// the same [`FixedSendBufPool`](crate::io_driver::FixedSendBufPool).
     pub fn send_vectored_fixed_zc(&self, bufs: Vec<PooledBuf>) -> WriteVectoredFixedSocketZc {
         socket_send_vectored_fixed_zc(self, bufs)
     }
