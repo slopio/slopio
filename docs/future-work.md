@@ -10,7 +10,7 @@ The option would make three links line up:
 
 - **Queue to core.** Interrupt affinity, one queue's IRQ per CPU, and XPS for the transmit side. System configuration rather than runtime code. The runtime reads it without privilege and reports at startup whether the steering threads' CPUs are where packets are processed (see [topology](topology.md)); it does not refuse to start. Setting it is left to a separate tool run as root, still to write.
 - **Core to worker.** Already done by `thread_per_core`.
-- **Connection to worker.** For TCP and UDP, done, for the groups built with `net.steer_connections`: each thread's listeners and UDP sockets carry `SO_INCOMING_CPU`, and the kernel hands a connection or a datagram to the socket of the CPU that received it, hash as fallback (see [topology](topology.md)). Outgoing connections are not covered: their replies arrive on whichever queue the NIC's hash picks. For QUIC, the worker index encoded in the connection ID is chosen from the CPU that received the Initial, so the CID keeps every later datagram on the same core, migration included.
+- **Connection to worker.** For TCP and UDP, done, for the groups built with `net.steer_connections`: each thread's listeners and UDP sockets carry `SO_INCOMING_CPU`, and the kernel hands a connection or a datagram to the socket of the CPU that received it, hash as fallback (see [topology](topology.md)). Outgoing connections are not covered: their replies arrive on whichever queue the NIC's hash picks. For QUIC, partly: `slopio-ebpf-balancer` keeps a connection on the worker whose index its connection ID carries, migration included, but that worker is first picked by hash, not from the CPU that received the Initial.
 
 Done: `slopio::net::steering_stats()` counts, per steering thread, the connections it accepted and how many arrived on its own CPU, read from `SO_INCOMING_CPU` on each accepted socket. The application exports it with its other metrics; a falling share shows `irqbalance` or a NIC reconfiguration undoing the alignment. There is no such count for UDP: the kernel does not record the receiving CPU on an unconnected socket.
 
@@ -18,7 +18,7 @@ Done: `slopio::net::steering_stats()` counts, per steering thread, the connectio
 
 ## NAPI busy polling on the ring
 
-With the alignment in place, one seam remains: the kernel's softirq, triggered by the interrupt, drains the queue and preempts the worker to do so. `IORING_REGISTER_NAPI` (kernel 6.7, static tracking in 6.13) lets the ring poll its queue itself for a bounded time before sleeping. The worker becomes the thread that empties its NIC queue: no interrupt, no softirq, no wakeup on the hot path, receive latency down to a few microseconds.
+With the alignment in place, one seam remains: the kernel's softirq, triggered by the interrupt, drains the queue and preempts the worker to do so. `IORING_REGISTER_NAPI` (kernel 6.9, static tracking in 6.13) lets the ring poll its queue itself for a bounded time before sleeping. The worker becomes the thread that empties its NIC queue: no interrupt, no softirq, no wakeup on the hot path, receive latency down to a few microseconds.
 
 Available, off by default: `RingOptions::napi_busy_poll` registers NAPI on the ring at startup with that budget, in dynamic mode, where the kernel learns the queues from the sockets the ring uses; with connections steered to the CPU that receives them (`net.steer_connections`, see [topology](topology.md)), that is the core's own queue. `napi_prefer_busy_poll` asks the kernel to defer the queue's interrupts while the ring polls it; it needs two per-interface sysfs settings, `napi_defer_hard_irqs` and `gro_flush_timeout`, which the runtime documents but does not set. Static mode, with the NAPI id of the core's queue given explicitly, is still to do.
 
@@ -49,15 +49,14 @@ The remaining slow drift to watch: memory freed by a worker other than the one t
 
 ## Allocator tuning
 
-The global allocator is mimalloc, with per-thread heaps, which is what makes allocation lock-free in a thread-per-core process. Three of its environment variables are worth trying on a dedicated machine, none of them is a default:
+The global allocator is mimalloc, with per-thread heaps, which is what makes allocation lock-free in a thread-per-core process. Two of its environment variables are worth trying on a dedicated machine, neither is a default:
 
 ```sh
-MIMALLOC_LARGE_OS_PAGES=1   # back heaps with 2 MiB pages: fewer TLB misses on large buffer pools
-MIMALLOC_PAGE_RESET=0       # never return freed pages to the OS: no page faults on the next burst
-MIMALLOC_EAGER_COMMIT=1     # commit memory up front instead of on first touch
+MIMALLOC_ALLOW_LARGE_OS_PAGES=1   # back heaps with 2 MiB pages: fewer TLB misses on large buffer pools
+MIMALLOC_PURGE_DELAY=-1           # never return freed pages to the OS: no page faults on the next burst
 ```
 
-All three trade memory for latency predictability. Large pages need hugepages available on the host and pay off mainly on the fixed send pool and buffer rings. Disabling page reset is what you want when the process owns the machine, and what you do not want under a memory limit.
+Both trade memory for latency predictability. Large pages need hugepages available on the host and pay off mainly on the fixed send pool and buffer rings. Disabling the purge is what you want when the process owns the machine, and what you do not want under a memory limit.
 
 **Pays when:** dedicated hosts, latency targets, large pools. **Does not pay when:** memory is constrained, or the process shares the machine.
 
@@ -90,9 +89,8 @@ The design question is the API: a chain is only safe if every buffer in it stays
 
 Each step only makes sense once the previous one holds, and each has a number that says whether to take it:
 
-1. Cpuset-aware pinning. No measurement needed, it fixes a crash.
-2. Queue alignment. Cross-CPU interrupts, the `RES` line in `/proc/interrupts`, rising with connection count.
-3. NAPI busy polling. Interrupt rate per core and worker idle time from `mpstat`.
-4. NUMA placement. `numa_maps` and `numastat` for the process, `node-load-misses` from `perf`.
+1. Queue alignment. Cross-CPU interrupts, the `RES` line in `/proc/interrupts`, rising with connection count.
+2. NAPI busy polling. Interrupt rate per core and worker idle time from `mpstat`.
+3. NUMA placement. `numa_maps` and `numastat` for the process, `node-load-misses` from `perf`.
 
 Measure first, enable second, per deployment, never by default.

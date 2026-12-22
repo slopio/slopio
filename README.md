@@ -24,7 +24,7 @@ Experimental. The API changes between 0.x versions, and some subsystems are stub
 slopio = "0.1"
 ```
 
-Use `thread_per_core` instead of `main_thread` to run one such loop per core, with the workers able to [message each other](docs/messaging.md). When threads do different jobs, a [topology](docs/topology.md) gives each kind its own CPUs and ring settings.
+`main_thread` runs one event loop on the current thread; `thread_per_core` runs one per core, with the workers able to [message each other](docs/messaging.md). When threads do different jobs, a [topology](docs/topology.md) gives each kind its own CPUs and ring settings.
 
 ## Documentation
 
@@ -47,7 +47,7 @@ Use `thread_per_core` instead of `main_thread` to run one such loop per core, wi
 |-------|------|
 | `slopio` | The runtime: entry points and topologies, tasks, the io_uring driver, timers, channels, `Bytes`, messaging, the machine reader, HTTP types, tracing and the simulator. See [architecture](docs/architecture.md) for its modules. |
 | `slopio-hot-reload` (`hot_reload/`) | Reloads a worker's configuration on `SIGHUP`, all or nothing: each component prepares its new state, then every one commits or none does. Built on the runtime's signal stream; every worker reloads its own copy. |
-| `slopio-ebpf-balancer` | Optional eBPF program steering QUIC connections to the right core under `SO_REUSEPORT`, behind the `ebpf_balancer` feature. Apart because it compiles C with `clang`. |
+| `slopio-ebpf-balancer` | Optional eBPF program steering QUIC connections to the right core under `SO_REUSEPORT`, used directly. Apart because it compiles C with `clang`. |
 
 ## Building and testing
 
@@ -63,15 +63,9 @@ cargo test -p slopio --features simulation --test simulated_runtime --test cance
 cargo test -p slopio-hot-reload --features simulation
 ```
 
-Those same suites run under Miri; the exact flags are in the header of each test file.
+`just test-sim` runs them all, and `just miri` runs them under Miri; the flags and the list of suites are in the `justfile`.
 
-To exercise the HTTP/3 path against a running server by hand, a `curl` built with HTTP/3 support works:
-
-```sh
-curl --http3 -k https://localhost:4433/{1,2,3} --parallel
-```
-
-Optional features on the `slopio` crate: `tracing`, `local_debug_collector`, `ebpf_balancer` (needs `clang`), `simulation`.
+Optional features on the `slopio` crate: `tracing`, `local_debug_collector`, `simulation`, and the `up_to_*` [verbosity ceilings](docs/telemetry.md#turning-it-on).
 
 ## License
 

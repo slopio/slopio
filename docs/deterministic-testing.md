@@ -168,7 +168,7 @@ What a worker does with a signal is the runtime's: with no `Signals` stream, `SI
 By default a completion lands as soon as the runtime next waits on the ring, in submission order. Nothing invents latency. When a test needs an interleaving, it says so:
 
 - **`.after(duration)`** holds a completion back. This is how you write "the read lands after the timeout" or "the second chunk arrives ten seconds later".
-- **`.after_between(min, max)`** draws the delay from a range. Along with how a flow splits and spaces its drains, and `signal_between`, this is the only randomness in the simulator. Both happen only where a test asks for them, and both are fixed by the seed given to the builder, so a failing run can be replayed exactly.
+- **`.after_between(min, max)`** draws the delay from a range. Nothing is random unless a test asks for it: a delay like this one, a flow, a dialogue, a fault, an actor that draws. All of it is fixed by the seed given to the builder, so a failing run can be replayed exactly.
 - **Batches.** Completions declared together in one `vec![...]` inside a multishot sequence land in the same drain of the completion queue, so the task sees them without going back to the event loop. Completions declared apart land in separate drains, with the program making progress in between. The difference is observable and worth stating rather than leaving to chance.
 
 ## Virtual time
@@ -204,7 +204,7 @@ It also makes the runtime runnable under Miri, which a real io_uring never can b
 
 ## Limits
 
-- Sends never block and never see backpressure. The simulator models the completion, not the network.
+- Sends on a scripted descriptor never block and never see backpressure. The simulator models the completion, not the network; an actor can hold a write.
 - A scripted descriptor's far end is only a state, closed or reset; for a peer that answers, attach an actor.
 - A file has no content: what a read returns is scripted, and nothing compares it with what was written. Whether an open's flags could have succeeded is not judged either: an open that must fail is scripted to fail.
-- The simulator is reachable from `slopio` only. The `slopio` facade's entry points always build a real ring.
+- `main_thread`, `thread_per_core` and `Topology` always build a real ring: a simulated run goes through `RuntimeInner::simulated`, one worker at a time.

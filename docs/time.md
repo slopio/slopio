@@ -8,15 +8,15 @@ The runtime has no timer thread. Time is one more thing the event loop drives: o
 - **`timeout(duration, future)`** races a future against a sleep and gives you `Ok(output)` or `Err(())`. The losing side is dropped, so a timed-out I/O operation is cancelled the way described in [cancellation](cancellation.md).
 - **`repeat(interval, f)`** runs an async closure forever with a sleep between runs, and stops on shutdown.
 - **`retry(max, delay, f, should_retry)`** re-runs a fallible async closure with a fixed delay between attempts, up to a maximum, and also stops on shutdown.
-- **`slopio::now()`** returns the current wall-clock time as a `SystemTime`, see below.
+- **`slopio::runtime::now()`** returns the current wall-clock time as a `SystemTime`, see below.
 
 ## Reading the time is free
 
-Every turn of the event loop reads the OS clock, to advance its timer stores, and keeps the value. `slopio::now()` hands that value back: it is a read of a thread-local, no syscall, no vDSO call, no atomic. You can call it on every request, on every log line, in every loop iteration, at zero cost.
+Every turn of the event loop reads the OS clock, to advance its timer stores, and keeps the value. `slopio::runtime::now()` hands that value back: it is a read of a thread-local, no syscall, no vDSO call, no atomic. You can call it on every request, on every log line, in every loop iteration, at zero cost.
 
-Arming a timer reads the clock once more, so a sleep counts from the moment it is first polled, not from the start of the turn. `slopio::now()` does not move when that happens.
+Arming a timer reads the clock once more, so a sleep counts from the moment it is first polled, not from the start of the turn. `slopio::runtime::now()` does not move when that happens.
 
-The trade-off is that `slopio::now()` is only as fresh as the last turn of the loop. Between two turns it does not move, and a task that runs for a long time without yielding sees the same timestamp throughout. Use it for timestamps and coarse deadlines; use `std::time::Instant::now()` when you are measuring something.
+The trade-off is that `slopio::runtime::now()` is only as fresh as the last turn of the loop. Between two turns it does not move, and a task that runs for a long time without yielding sees the same timestamp throughout. Use it for timestamps and coarse deadlines; use `std::time::Instant::now()` when you are measuring something.
 
 ## Resolution
 

@@ -4,7 +4,7 @@ How the runtime is put together, the rules its design follows, and the conventio
 
 ## The crate and its modules
 
-Everything is in one crate, `slopio`, except the eBPF balancer, `slopio-ebpf-balancer`: it compiles a C program with `clang` at build time, so it stays apart, behind the `ebpf_balancer` feature.
+The runtime is one crate, `slopio`. Two others sit beside it: `slopio-hot-reload`, which reloads a configuration on `SIGHUP` using only the runtime's public API, and the eBPF balancer, `slopio-ebpf-balancer`, apart because it compiles a C program with `clang` at build time.
 
 | Module | Role |
 |--------|------|
@@ -15,6 +15,7 @@ Everything is in one crate, `slopio`, except the eBPF balancer, `slopio-ebpf-bal
 | `bytes`, `channels`, `streams`, `task` | `Bytes` and `BytesMut` for one thread, channels, the `Stream` traits, task handles. |
 | `http` | The `http` crate's types on the runtime's `Bytes`, not `Send`. |
 | `timers`, `buf_ring_memory` | Internal: the two timer stores the event loop drives, a timing wheel for any duration up to one hour and a queue for exactly five seconds, see [time](time.md); and the memory of provided buffer rings. |
+| `metrics` | Counters, gauges and histograms, one set per worker. Counts only with the `tracing` feature, see [metrics](metrics.md). |
 | `tracing`, `deterministic_testing` | Behind the `tracing` and `simulation` features: spans and their export, the simulated kernel. |
 
 Dependencies are few and chosen one by one: `io-uring`, `libc`, `rustix`, `socket2`, `slab`, `pin-project`, `bitfield-struct`, and `libmimalloc-sys` for the global allocator. There is no tokio, no `futures`, no `bytes` crate in the runtime's dependencies: what the runtime needs from them it has its own version of, shaped for one thread.
@@ -65,7 +66,7 @@ Everything a runtime is built with is decided when it is created and does not ch
 ## Testing
 
 - **Real-ring tests** live in each crate's `tests/` directory and run against the kernel. They are the default.
-- **Simulated suites** run the real driver, slabs and state machines over `FakeRing`, a scripted kernel with virtual time, see [deterministic testing](deterministic-testing.md). They need the `simulation` feature: each declares `required-features = ["simulation"]` in its manifest and is listed in `MIRI_SUITES` in the `justfile`, which `just test-sim` and CI run. The same suites run under Miri; the flags are in each file's header.
+- **Simulated suites** run the real driver, slabs and state machines over `FakeRing`, a scripted kernel with virtual time, see [deterministic testing](deterministic-testing.md). They need the `simulation` feature: each declares `required-features = ["simulation"]` in its manifest and is listed in `MIRI_SUITES` in the `justfile`, which `just test-sim` and CI run. The same suites run under Miri with `just miri`; the flags are in the `justfile`.
 - **Inline `#[cfg(test)]` modules** are for code that is not async: parsing, placement, formatting. Code that reads the machine takes its root directories as parameters, so its tests read recorded `/sys` and `/proc` trees.
 
 Test binaries run in parallel sometimes fail to build a ring. Before blaming a change, run the failing binary on its own.
