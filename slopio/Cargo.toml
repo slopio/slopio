@@ -67,6 +67,10 @@ harness = false
 # Skipped outright without the feature, rather than compiled to an empty binary:
 # `cargo test` then says nothing about them instead of reporting "0 passed, ok".
 [[test]]
+name = "tracing_runtime"
+required-features = ["simulation", "tracing"]
+
+[[test]]
 name = "fake_ring"
 required-features = ["simulation"]
 

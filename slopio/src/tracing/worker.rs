@@ -13,6 +13,7 @@ use std::time::{Duration, SystemTime};
 
 use crate::runtime::TIME_DRIVER;
 use crate::runtime::time::timeout;
+use crate::task::Handle;
 
 use super::collector::Collector;
 use super::context::{Context, Place, in_task};
@@ -113,21 +114,34 @@ impl Worker {
 /// are exported already.
 pub async fn traced<C: Collector + 'static, F: Future>(mut collector: C, root: F) -> F::Output {
     let exporter = Exporter::install();
-    let mut export = in_task(Place::Muted, || {
+    let mut export = KillOnDrop(Some(in_task(Place::Muted, || {
         crate::spawn(async move {
             while let Some(batch) = next_batch().await {
                 collector.export(&batch).await;
             }
         })
-    });
+    })));
     let output = root.await;
     exporter.close();
-    if timeout(FLUSH_TIMEOUT, &mut export).await.is_err() {
-        export.kill();
+    let flushed = timeout(FLUSH_TIMEOUT, export.0.as_mut().expect("not dropped"));
+    if flushed.await.is_err() {
+        drop(export);
         // The scheduler drops it on its next pass.
         crate::yield_now().await;
     }
     output
+}
+
+/// The export of a [`traced`] dropped halfway: nothing would wake it again, nor
+/// free its collector.
+struct KillOnDrop(Option<Handle<()>>);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.take() {
+            task.kill();
+        }
+    }
 }
 
 /// Everything ended since the last batch, once there is something; `None` once

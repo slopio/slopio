@@ -54,7 +54,7 @@ A `Context` is a place in a trace. It prints as a W3C `traceparent` header value
 
 `Collector::export` is given a `Batch`: `spans()`, `events()` for those outside any span, and `dropped()`. Dynamic text belongs to its span, so it is read through it, `span.str(text)`, and cannot be kept past the batch. What the collector and the tasks it spawns record is ignored: it would feed itself forever.
 
-When the root future returns, the worker waits up to five seconds for the last spans to be exported.
+When the root future returns, the worker waits up to five seconds for the last spans to be exported. A span still open then, in a task left running, is not exported.
 
 ## Cost
 
