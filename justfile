@@ -11,10 +11,6 @@ MIRIFLAGS := "-Zmiri-disable-isolation -Zmiri-permissive-provenance -Zmiri-tree-
 # io_uring and take the whole run down with an unsupported syscall.
 MIRI_SUITES := "--test channels --test channels_unbounded --test channels_bounded --test channels_vec --test channels_mpsc --test fake_ring --test simulated_runtime --test simulated_files --test cancellation --test kill --test kill_drop --test task_free --test multishot_rearm --test root_waker --test buf_ring_reserve --test dst_echo --test actors --test spawn_next --test bytes_ring --test buf_ring_incremental --test dst_signals"
 
-# Launch Tempo + Grafana, then run the HTTP example
-dev: observability
-    cargo run --example http
-
 # Start Tempo and Grafana (idempotent)
 observability: tempo grafana
 
@@ -34,6 +30,8 @@ tempo:
       receivers:
         otlp:
           protocols:
+            grpc:
+              endpoint: 0.0.0.0:4317
             http:
               endpoint: 0.0.0.0:4318
 
@@ -48,7 +46,7 @@ tempo:
     fi
     if [ -z "$(docker ps --filter name=^tempo$ --filter status=running -q)" ]; then
         docker run -d --name tempo --network observability \
-            -p 4318:4318 -p 3200:3200 \
+            -p 4317:4317 -p 4318:4318 -p 3200:3200 \
             -v "$(pwd)/{{TEMPO_CONFIG}}:/etc/tempo/tempo.yaml" \
             grafana/tempo:latest -config.file=/etc/tempo/tempo.yaml
         echo "Tempo started"
@@ -102,9 +100,3 @@ miri-one suite filter="":
 # The channels alone, which need neither a ring nor a clock
 miri-channels:
     MIRIFLAGS="-Zmiri-tree-borrows" cargo +nightly miri test -p slopio --test channels
-
-# Run the thread_per_core multithread stress test with eBPF balancer
-test-multithread:
-    cargo test test_http3_multithread_stress --features test-monitor --no-run 2>&1 \
-        | grep -oP 'Executable tests/http3_test.rs \(\K[^)]+' \
-        | xargs -I{} sudo {} test_http3_multithread_stress --nocapture
