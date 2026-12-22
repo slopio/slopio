@@ -50,9 +50,26 @@ impl<G: Group> Deref for Local<G> {
 
 thread_local!(static GROUPS: RefCell<Vec<&'static dyn Group>> = const { RefCell::new(Vec::new()) });
 
+/// Miri takes what nothing points to for a leak, and these outlive their thread
+/// on purpose: hold them from a static, so that it still finds the others.
+#[cfg(miri)]
+mod kept {
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicPtr;
+
+    static KEPT: Mutex<Vec<AtomicPtr<()>>> = Mutex::new(Vec::new());
+
+    pub fn keep<G>(group: &'static G) {
+        let group = std::ptr::from_ref(group).cast_mut().cast();
+        KEPT.lock().unwrap().push(AtomicPtr::new(group));
+    }
+}
+
 /// Keep a thread's metrics for good, where [`read`] finds them.
 pub fn register<G: Group>(group: Box<G>) -> &'static G {
     let group: &'static G = Box::leak(group);
+    #[cfg(miri)]
+    kept::keep(group);
     // Gone if the thread is exiting: nothing reads it then.
     let _ = GROUPS.try_with(|g| g.borrow_mut().push(group));
     group

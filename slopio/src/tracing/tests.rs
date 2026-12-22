@@ -727,6 +727,7 @@ mod exporting {
     use std::rc::Rc;
     use std::time::Duration;
 
+    use super::super::collector::{Failure, Signal, export_lost};
     use super::super::worker::FLUSH_TIMEOUT;
     use super::*;
     use crate::deterministic_testing::FakeRing;
@@ -829,6 +830,44 @@ mod exporting {
         assert_eq!(seen[3].1, 301, "the last ones come first");
     }
 
+    /// Delivers nothing.
+    struct Failing;
+
+    impl Collector for Failing {
+        async fn export(&mut self, batch: &Batch) {
+            let count = batch.spans().count() as u64;
+            export_lost(Signal::Traces, count, Failure::Refused, "in a test");
+        }
+    }
+
+    #[test]
+    fn what_is_lost_is_counted_by_reason() {
+        simulated(traced(Failing, async {
+            (0..3).for_each(|_| drop(Span::new("s", Level::Info)));
+            Sleep::during(Duration::from_millis(50)).await;
+            // More than the queue holds, before the collector runs.
+            let text = "x".repeat(60 * 1024);
+            for _ in 0..200 {
+                Span::new("large", Level::Info).attr_str("k", &text);
+            }
+        }));
+        let mut lost = std::collections::HashMap::new();
+        crate::metrics::read(|metric| {
+            assert_eq!(metric.name(), "slopio.export.lost");
+            for point in metric.points() {
+                let crate::metrics::Value::Counter(n) = point.value else {
+                    panic!("not a counter")
+                };
+                let labels: Vec<_> = point.labels().collect();
+                assert_eq!(labels[0], ("signal", "traces"));
+                lost.insert(labels[1].1, n);
+            }
+        });
+        assert_eq!(lost.len(), 2, "{lost:?}");
+        assert!(lost["behind"] > 50);
+        assert_eq!(lost["behind"] + lost["refused"], 203);
+    }
+
     struct Stuck(Rc<Cell<bool>>);
 
     impl Collector for Stuck {
@@ -860,6 +899,10 @@ mod exporting {
             assert!(waited >= FLUSH_TIMEOUT && waited < FLUSH_TIMEOUT * 2);
             assert!(dropped.get());
         }
+        // What it held is lost, once each time.
+        let text = crate::metrics::current().to_string();
+        let lost = "slopio.export.lost{signal=\"traces\",reason=\"stopped\"} 2\n";
+        assert_eq!(text, lost);
     }
 }
 

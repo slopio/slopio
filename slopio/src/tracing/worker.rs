@@ -17,7 +17,7 @@ use crate::runtime::select::{SelectResult, select};
 use crate::runtime::time::{Sleep, timeout};
 use crate::task::Handle;
 
-use super::collector::Collector;
+use super::collector::{Collector, Exporting, Failure, Signal, export_lost};
 use super::context::{Context, Place, in_task};
 use super::data::{Event, SpanData, SpanId, TraceId};
 use super::held::{Ended, Held, Recorded};
@@ -58,6 +58,8 @@ pub(super) struct Worker {
     pub(super) exporting: bool,
     /// No batch is coming after the spans already there.
     closing: bool,
+    /// The collector was given up on: a batch dropped now is lost.
+    abandoned: bool,
     exporter: Option<Waker>,
 }
 
@@ -72,6 +74,7 @@ thread_local!(pub(super) static WORKER: RefCell<Worker> = const {
         scratch: String::new(),
         exporting: false,
         closing: false,
+        abandoned: false,
         exporter: None,
     })
 });
@@ -162,6 +165,8 @@ impl Worker {
 /// seconds for what already ended to be exported. Panics if the thread's spans
 /// are exported already.
 pub async fn traced<C: Collector + 'static, F: Future>(mut collector: C, root: F) -> F::Output {
+    // First, to end last: once all that was lost is known.
+    let _exporting = Exporting::start();
     let exporter = Exporter::install();
     let mut export = KillOnDrop(Some(in_task(Place::Muted, || {
         crate::spawn(async move {
@@ -173,7 +178,13 @@ pub async fn traced<C: Collector + 'static, F: Future>(mut collector: C, root: F
                         collector.export_metrics().await;
                         due.set(elapsed(every));
                     }
-                    SelectResult::Second(Some(batch)) => collector.export(&batch).await,
+                    SelectResult::Second(Some(batch)) => {
+                        if batch.dropped() > 0 {
+                            let why = "the collector is too slow for what is recorded";
+                            export_lost(Signal::Traces, batch.dropped(), Failure::Behind, why);
+                        }
+                        collector.export(&batch).await;
+                    }
                     SelectResult::Second(None) => break,
                 }
             }
@@ -186,6 +197,7 @@ pub async fn traced<C: Collector + 'static, F: Future>(mut collector: C, root: F
     exporter.close();
     let flushed = timeout(FLUSH_TIMEOUT, export.0.as_mut().expect("not dropped"));
     if flushed.await.is_err() {
+        WORKER.with_borrow_mut(|w| w.abandoned = true);
         drop(export);
         // The scheduler drops it on its next pass.
         crate::yield_now().await;
@@ -248,6 +260,7 @@ impl Exporter {
             assert!(!w.exporting, "this thread already exports its spans");
             w.exporting = true;
             w.closing = false;
+            w.abandoned = false;
         });
         Self {
             _not_send: PhantomData,
@@ -331,6 +344,16 @@ impl Batch {
 impl Drop for Batch {
     fn drop(&mut self) {
         let mut records = std::mem::take(&mut self.records);
+        if WORKER.try_with(|w| w.borrow().abandoned).unwrap_or(false) {
+            // Some may have got through, the answer alone being late.
+            let logs = records.iter().filter(|r| r.loose).count();
+            for (signal, count) in [(Signal::Traces, records.len() - logs), (Signal::Logs, logs)] {
+                if count > 0 {
+                    let why = "still waiting for the collector";
+                    export_lost(signal, count as u64, Failure::Stopped, why);
+                }
+            }
+        }
         let _ = WORKER.try_with(|w| {
             let mut w = w.borrow_mut();
             records.drain(..).for_each(|r| w.recycle(r));

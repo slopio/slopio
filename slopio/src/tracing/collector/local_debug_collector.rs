@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::tracing::collector::Collector;
+use crate::tracing::collector::{Collector, Failure, Signal, export_lost, export_sent};
 use crate::tracing::{
     Batch, Event, KeyValue, LooseEvent, SpanData, SpanId, SpanKind, Status, Value, thread_id,
 };
@@ -96,10 +96,6 @@ impl Collector for LocalDebugCollector {
         if self.needs_rotation() {
             self.rotate();
         }
-        if self.file.is_none() {
-            self.open_file();
-        }
-
         self.encode_buf.clear();
         for span in batch.spans() {
             encode_span(&mut self.encode_buf, span);
@@ -114,16 +110,39 @@ impl Collector for LocalDebugCollector {
             return;
         }
 
-        if let Some(file) = self.file.as_mut() {
-            match file.write_all(&self.encode_buf) {
-                Ok(()) => self.current_size += self.encode_buf.len() as u64,
-                Err(e) => eprintln!("LocalDebugCollector: write failed: {}", e),
+        let written = self.write();
+        for (signal, count) in [
+            (Signal::Traces, batch.spans().count()),
+            (Signal::Logs, batch.events().count()),
+        ] {
+            match &written {
+                _ if count == 0 => {}
+                Ok(()) => export_sent(signal),
+                Err(e) => {
+                    let why = format_args!("writing to {}: {e}", self.config.dir.display());
+                    export_lost(signal, count as u64, Failure::Unreachable, why);
+                }
             }
         }
     }
 }
 
 impl LocalDebugCollector {
+    fn write(&mut self) -> std::io::Result<()> {
+        let file = match &mut self.file {
+            Some(file) => file,
+            None => {
+                let file = self.create()?;
+                self.current_size = 0;
+                self.opened_at = Instant::now();
+                self.file.insert(file)
+            }
+        };
+        file.write_all(&self.encode_buf)?;
+        self.current_size += self.encode_buf.len() as u64;
+        Ok(())
+    }
+
     fn needs_rotation(&self) -> bool {
         self.file.is_some()
             && (self.current_size >= self.config.max_file_size
@@ -135,7 +154,7 @@ impl LocalDebugCollector {
         self.prune_old_files();
     }
 
-    fn open_file(&mut self) {
+    fn create(&self) -> std::io::Result<File> {
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -144,20 +163,7 @@ impl LocalDebugCollector {
             "{}-core{:03}-{}.jsonl",
             self.config.file_prefix, self.thread_id, ts
         ));
-        match OpenOptions::new().create(true).append(true).open(&path) {
-            Ok(f) => {
-                self.file = Some(f);
-                self.current_size = 0;
-                self.opened_at = Instant::now();
-            }
-            Err(e) => {
-                eprintln!(
-                    "LocalDebugCollector: failed to open {}: {}",
-                    path.display(),
-                    e
-                );
-            }
-        }
+        OpenOptions::new().create(true).append(true).open(&path)
     }
 
     fn prune_old_files(&self) {

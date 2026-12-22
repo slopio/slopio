@@ -97,6 +97,20 @@ One that takes [metrics](metrics.md) too says how often in `metrics_every`, and 
 
 When the root future returns, the worker waits up to five seconds for the last spans to be exported. A span still open then, in a task left running, is not exported.
 
+## When the export fails
+
+What cannot be delivered is lost, and the runtime tells of it in two places, since the collector is the one place that cannot be told. On stderr, once for the process, as it starts failing, as it works again after ten seconds without a failure, and as the program stops if it never did:
+
+```text
+slopio: exporting traces fails, unreachable: 127.0.0.1:4317: Connection refused
+slopio: exporting traces works again, having failed for 130.0s: 48210 lost
+slopio: stopping, traces still not exported: 312 lost
+```
+
+And in the [metric](metrics.md) `slopio.export.lost`, by `signal` (`traces`, `logs`) and `reason`: `unreachable`, `refused`, `timeout`, `unsupported`, `behind` when more is recorded than the collector can follow, `stopped` for what was still waiting at the end. A counter is sent as a total, so the losses of an outage arrive with the first export after it.
+
+A collector of yours takes part by calling `export_sent` and `export_lost`, from `slopio::tracing::collector`.
+
 ## Cost
 
 Telemetry is designed so that you can leave it on in production at the `info` level.
@@ -109,4 +123,4 @@ Telemetry is designed so that you can leave it on in production at the `info` le
 
 ## What is not there yet
 
-The OTLP exporter has one setting, the endpoint, over plaintext HTTP/2; a batch that fails or is unanswered after ten seconds is lost. It has no compression, no TLS, no authentication headers, and does not read the standard `OTEL_*` environment variables.
+The OTLP exporter has one setting, the endpoint, over plaintext HTTP/2; a batch that fails or is unanswered after ten seconds is [lost](#when-the-export-fails), not sent again. It has no compression, no TLS, no authentication headers, and does not read the standard `OTEL_*` environment variables.
