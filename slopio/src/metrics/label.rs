@@ -43,6 +43,17 @@ labels!(2 A B);
 labels!(3 A B C);
 labels!(4 A B C D);
 
+/// The number of a series, as [`Labels`] has them.
+macro_rules! series {
+    ($($label:ident $arg:ident)*) => {{
+        let series = 0;
+        $(let series = series * $label::VALUES.len() + $arg.index();)*
+        series
+    }};
+}
+
+pub(super) use series;
+
 /// Whether no two are the same, for the macros to check as they compile.
 pub const fn distinct(texts: &[&str]) -> bool {
     const fn same(a: &[u8], b: &[u8]) -> bool {

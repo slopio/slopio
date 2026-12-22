@@ -3,7 +3,7 @@
 use std::cell::Cell;
 use std::marker::PhantomData;
 
-use super::label::{Label, Labels, distinct};
+use super::label::{Label, Labels, distinct, series};
 use super::read::{Instrument, Value};
 
 /// Series one metric has at most: the values of its labels multiplied, every
@@ -11,7 +11,7 @@ use super::read::{Instrument, Value};
 pub const MAX_SERIES: usize = 4096;
 
 /// What `new` checks of a metric, as it compiles.
-const fn check<L: Labels, const N: usize>(keys: &[&str]) {
+pub(super) const fn check<L: Labels, const N: usize>(keys: &[&str]) {
     assert!(N == L::SERIES, "one cell per series");
     assert!(N <= MAX_SERIES, "too many series: MAX_SERIES at most");
     assert!(keys.len() == L::LABELS, "one key per label");
@@ -97,15 +97,6 @@ macro_rules! record {
     };
 }
 
-/// The number of a series, as [`Labels`] has them.
-macro_rules! series {
-    ($($label:ident $arg:ident)*) => {{
-        let series = 0;
-        $(let series = series * $label::VALUES.len() + $arg.index();)*
-        series
-    }};
-}
-
 record!();
 record!(A a);
 record!(A a B b);
@@ -125,7 +116,7 @@ impl<L: Labels, const N: usize> Instrument for Counter<L, N> {
         N
     }
 
-    fn value(&self, series: usize) -> Option<Value> {
+    fn value(&self, series: usize) -> Option<Value<'_>> {
         let count = self.series[series].get();
         (count > 0).then_some(Value::Counter(count))
     }
@@ -148,7 +139,7 @@ impl<L: Labels, const N: usize> Instrument for Gauge<L, N> {
         N
     }
 
-    fn value(&self, series: usize) -> Option<Value> {
+    fn value(&self, series: usize) -> Option<Value<'_>> {
         self.series[series].get().map(Value::Gauge)
     }
 

@@ -1,4 +1,5 @@
-//! Numbers followed over time: counters and gauges, one set per worker.
+//! Numbers followed over time: counters, gauges and histograms, one set per
+//! worker.
 //!
 //! [`metrics!`](crate::metrics!) declares a struct of them and the static that
 //! reaches this thread's own. A label is an enum, declared with
@@ -44,6 +45,7 @@
 
 #![forbid(unsafe_code)]
 
+mod histogram;
 mod instrument;
 mod label;
 mod macros;
@@ -51,6 +53,7 @@ mod read;
 #[cfg(test)]
 mod tests;
 
+pub use histogram::{Distribution, Histogram};
 pub use instrument::{Counter, Gauge, MAX_SERIES};
 pub use label::{Label, Labels};
 pub use read::{Current, Metric, Point, Value, current, read};

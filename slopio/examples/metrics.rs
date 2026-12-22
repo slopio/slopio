@@ -5,7 +5,7 @@
 //! echo hello | nc -N 127.0.0.1 8080
 //! echo fail  | nc -N 127.0.0.1 8080
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use slopio::io_driver::operations::sockets::recv::socket_recv;
 use slopio::net::{MultiAccept, SocketWrapper, send_all};
@@ -25,6 +25,7 @@ slopio::metrics! {
     static SERVER: ServerMetrics {
         requests: Counter[word: Word, outcome: Outcome] = "requests",
         received: Counter = "received.bytes",
+        duration: Histogram[word: Word] = "duration",
         open: Gauge = "connections",
     }
 }
@@ -64,6 +65,7 @@ async fn serve(socket: &SocketWrapper) {
         return;
     };
     SERVER.received.add(read as u64);
+    let started = Instant::now();
     let (word, outcome) = match buffer[..read].trim_ascii() {
         b"hello" => (Word::Hello, Outcome::Served),
         b"fail" => (Word::Fail, Outcome::Failed),
@@ -71,4 +73,5 @@ async fn serve(socket: &SocketWrapper) {
     };
     SERVER.requests.add(1, word, outcome);
     let _ = send_all(socket, b"done\n").await;
+    SERVER.duration.record(started.elapsed(), word);
 }

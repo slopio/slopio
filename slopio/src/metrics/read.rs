@@ -5,6 +5,8 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::ops::Deref;
 
+use super::histogram::Distribution;
+
 /// What a metric is, whatever its labels.
 pub trait Instrument {
     fn name(&self) -> &'static str;
@@ -12,7 +14,7 @@ pub trait Instrument {
     /// How many series there can be.
     fn series(&self) -> usize;
     /// `None` for a series never used.
-    fn value(&self, series: usize) -> Option<Value>;
+    fn value(&self, series: usize) -> Option<Value<'_>>;
     fn label(&self, series: usize, position: usize) -> &'static str;
 }
 
@@ -56,12 +58,13 @@ pub fn register<G: Group>(group: Box<G>) -> &'static G {
     group
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
-pub enum Value {
+pub enum Value<'a> {
     /// Since the worker started.
     Counter(u64),
     Gauge(i64),
+    Histogram(Distribution<'a>),
 }
 
 /// One metric of this worker.
@@ -71,7 +74,7 @@ pub struct Metric<'a>(&'a dyn Instrument);
 /// One of its series, and where it stands.
 #[derive(Clone, Copy)]
 pub struct Point<'a> {
-    pub value: Value,
+    pub value: Value<'a>,
     metric: Metric<'a>,
     series: usize,
 }
@@ -151,5 +154,6 @@ fn line(f: &mut fmt::Formatter<'_>, metric: Metric<'_>, point: &Point<'_>) -> fm
     match point.value {
         Value::Counter(n) => writeln!(f, " {n}"),
         Value::Gauge(n) => writeln!(f, " {n}"),
+        Value::Histogram(d) => writeln!(f, " {d}"),
     }
 }

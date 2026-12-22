@@ -1,6 +1,6 @@
 # Metrics
 
-Counters and gauges, one set per worker. A trace tells why one request was slow; a metric counts them all, which [sampled](telemetry.md#keeping-fewer-traces) traces cannot.
+Counters, gauges and histograms, one set per worker. A trace tells why one request was slow; a metric counts them all, which [sampled](telemetry.md#keeping-fewer-traces) traces cannot.
 
 ## Declaring them
 
@@ -17,15 +17,18 @@ slopio::label! {
 slopio::metrics! {
     pub static HTTP: HttpMetrics {
         requests: Counter["http.route": Route, outcome: Outcome] = "http.server.requests",
+        latency: Histogram["http.route": Route] = "http.server.request.duration",
         open: Gauge = "http.server.connections",
     }
 }
 
 HTTP.open.add(1);
 HTTP.requests.add(1, Route::Users, Outcome::Served);
+HTTP.latency.record(took, Route::Users);
 ```
 
 - A `Counter` only goes up: `add`. A `Gauge` goes both ways: `add` and `set`.
+- A `Histogram` takes durations: `record`. It counts how many fell in each of 104 buckets, from a microsecond to a minute, each 19% wider than the one before. That tells how long the fastest 99% took to within a bucket, with nothing to configure. What is shorter or longer is counted in the first or last one.
 - A key is a name, or a string when it has a dot, as OpenTelemetry's own do.
 - A metric takes up to four labels, each checked by the compiler.
 
@@ -37,6 +40,7 @@ HTTP.requests.add(1, Route::Users, Outcome::Served);
 
 ```text
 http.server.requests{http.route="/users/{id}",outcome="served"} 1
+http.server.request.duration{http.route="/users/{id}"} count=1 sum=12.000ms p50<13.139ms p95<13.139ms p99<13.139ms
 http.server.connections 1
 ```
 
@@ -44,10 +48,10 @@ Each worker only sees its own; the whole is their sum. The `metrics` example pri
 
 ## Cost
 
-All series are known at compile time, so a metric is an array and counting is an addition: nothing is hashed, locked or shared. The first use on a worker allocates its struct, kept for as long as the process lives; nothing allocates after.
+All series are known at compile time, so a metric is an array and counting is an addition: nothing is hashed, locked or shared. The first use on a worker allocates its struct, kept for as long as the process lives; nothing allocates after, but for each series of a histogram the first time it is used.
 
-Memory is the product of the labels' values, 8 bytes each for a counter and 16 for a gauge, on every worker. A metric of more than 4096 series does not compile.
+Memory is the product of the labels' values, 8 bytes each for a counter or a histogram and 16 for a gauge, on every worker. A series of a histogram takes 840 more once used. A metric of more than 4096 series does not compile.
 
 ## What is not there yet
 
-Histograms, and the export over OTLP: metrics can only be read from the program.
+The export over OTLP: metrics can only be read from the program.

@@ -36,7 +36,7 @@ Use `thread_per_core` instead of `main_thread` to run one such loop per core, wi
 - [Messaging between workers](docs/messaging.md). Raw, typed, shared and request/reply messages over `MSG_RING`.
 - [Topology](docs/topology.md). Groups of threads with their own CPUs and ring options, `SQPOLL` included, next to the per-core workers.
 - [Telemetry](docs/telemetry.md). Spans, events, propagation and export, all behind features.
-- [Metrics](docs/metrics.md). Counters and gauges with typed labels, one set per worker.
+- [Metrics](docs/metrics.md). Counters, gauges and histograms with typed labels, one set per worker.
 - [Deterministic simulation testing](docs/deterministic-testing.md). Running the runtime against a scripted kernel.
 - [Architecture and code style](docs/architecture.md). How the crates and a worker fit together, the design rules, and the conventions the code is written in.
 - [Potential improvements](docs/future-work.md). Queue-to-core alignment, NAPI busy polling, NUMA and SMT awareness, and when each pays.

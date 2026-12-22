@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use super::*;
 
 crate::label! {
@@ -15,6 +17,7 @@ crate::metrics! {
         requests: Counter[method: Method, "http.outcome": Outcome] = "requests",
         open: Gauge = "open",
         free: Gauge[zone: Zone] = "free",
+        latency: Histogram[outcome: Outcome] = "latency",
     }
 }
 
@@ -38,12 +41,16 @@ fn what_was_counted_reads_back_and_nothing_else() {
     HTTP.open.add(-1);
     HTTP.free.set(7, Zone::C);
     HTTP.free.set(-2, Zone::C);
+    HTTP.latency.record(Duration::from_secs(1), Outcome::Failed);
+    HTTP.latency
+        .record(Duration::from_millis(13), Outcome::Failed);
     assert_eq!(
         current().to_string(),
         "requests{method=\"GET\",http.outcome=\"served\"} 1\n\
          requests{method=\"POST\",http.outcome=\"failed\"} 3\n\
          open 0\n\
-         free{zone=\"c\"} -2\n"
+         free{zone=\"c\"} -2\n\
+         latency{outcome=\"failed\"} count=2 sum=1.013s p50<13.139ms p95<1.189s p99<1.189s\n"
     );
 }
 
@@ -64,7 +71,7 @@ fn no_two_combinations_share_a_series() {
                         Method::VALUES[method.index()],
                         Outcome::VALUES[outcome.index()],
                     ];
-                    expected.push((Value::Counter(n), values.to_vec()));
+                    expected.push((n, values.to_vec()));
                 }
             }
         }
@@ -75,7 +82,10 @@ fn no_two_combinations_share_a_series() {
         for point in metric.points() {
             let (keys, values): (Vec<_>, Vec<_>) = point.labels().unzip();
             assert_eq!(keys, ["from", "to", "method", "outcome"]);
-            seen.push((point.value, values));
+            let Value::Counter(n) = point.value else {
+                panic!("{:?}", point.value)
+            };
+            seen.push((n, values));
         }
     });
     assert_eq!(seen, expected);
@@ -105,7 +115,7 @@ fn reading_can_count() {
             .add(1, Zone::A, Zone::B, Method::Get, Outcome::Served);
         names.push(metric.name());
     });
-    assert_eq!(names, ["requests", "open", "free", "moves"]);
+    assert_eq!(names, ["requests", "open", "free", "latency", "moves"]);
 }
 
 /// Miri has no allocation count.
@@ -117,6 +127,8 @@ fn only_the_first_use_allocates() {
     let use_all = || {
         HTTP.requests.add(1, Method::Get, Outcome::Served);
         HTTP.open.add(1);
+        HTTP.latency
+            .record(Duration::from_millis(3), Outcome::Served);
         let mut points = 0;
         read(|metric| {
             points += metric
@@ -128,7 +140,7 @@ fn only_the_first_use_allocates() {
     };
     use_all();
     let before = count::get();
-    (0..100).for_each(|_| assert_eq!(use_all(), 4));
+    (0..100).for_each(|_| assert_eq!(use_all(), 6));
     assert_eq!(count::get(), before);
 }
 
@@ -146,6 +158,15 @@ fn count_cost() {
     }
     println!(
         "counter, 2 labels: {:.2} ns",
+        started.elapsed().as_nanos() as f64 / f64::from(TIMES)
+    );
+    let started = std::time::Instant::now();
+    for i in 0..TIMES {
+        let took = Duration::from_nanos(black_box(u64::from(i)) * 100);
+        HTTP.latency.record(took, black_box(Outcome::Served));
+    }
+    println!(
+        "histogram, 1 label: {:.2} ns",
         started.elapsed().as_nanos() as f64 / f64::from(TIMES)
     );
     let started = std::time::Instant::now();
