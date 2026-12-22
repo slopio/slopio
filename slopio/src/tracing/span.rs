@@ -13,6 +13,7 @@ use super::data::{
     Event, KEPT_TEXT, KeyValue, MAX_ATTRIBUTES, MAX_EVENT_ATTRIBUTES, MAX_EVENTS, MAX_LINKS,
     MAX_TEXT, SpanData, SpanId, SpanKind, Status, Str, TraceId, Value,
 };
+use super::held::Recorded;
 use super::worker::{WORKER, now};
 use super::{Level, id, level_enabled, sampling};
 
@@ -136,6 +137,7 @@ impl Recorder {
     }
 
     fn event(self, level: Level, message: fmt::Arguments<'_>, attributes: &[(&'static str, &str)]) {
+        self.with(|d| d.warned |= level <= Level::Warn);
         if self.no_room_for_event() {
             return;
         }
@@ -228,12 +230,23 @@ impl Span {
             return Self::disabled();
         }
         let trace_id = parent.map_or_else(id::trace, |p| p.trace_id);
-        if !parent.map_or_else(|| sampling::keeps(trace_id), |p| p.sampled) {
+        let id = id::span();
+        let start = now();
+        let sampled = parent.map_or_else(|| sampling::keeps(trace_id), |p| p.sampled);
+        let recorded = if sampled {
+            Some(Recorded::Kept)
+        } else {
+            WORKER
+                .try_with(|w| w.borrow_mut().open_unsampled(trace_id, id, start))
+                .ok()
+                .flatten()
+        };
+        let Some(recorded) = recorded else {
             // The caller's own context if there is one: should something further
             // on be recorded after all, it hangs under a span that may exist.
-            let context = parent.unwrap_or_else(|| Context {
+            let context = parent.unwrap_or(Context {
                 trace_id,
-                span: id::span(),
+                span: id,
                 remote: false,
                 sampled: false,
             });
@@ -241,15 +254,16 @@ impl Span {
                 unsampled: Some(context),
                 ..Self::disabled()
             };
-        }
+        };
         let mut data = from_pool();
         data.trace_id = trace_id;
-        data.id = id::span();
+        data.id = id;
         data.parent = parent.map_or(SpanId::INVALID, |p| p.span);
         data.parent_is_remote = parent.is_some_and(|p| p.remote);
         data.name = name;
         data.level = level;
-        data.start = now();
+        data.start = start;
+        data.sampled = recorded == Recorded::Kept;
         Self::from_box(data)
     }
 
@@ -262,7 +276,7 @@ impl Span {
         data.name = "";
         data.level = level;
         data.parent_is_remote = context.is_some_and(|c| c.remote);
-        data.context_is_sampled = context.is_some_and(|c| c.sampled);
+        data.sampled = context.is_none_or(|c| c.sampled);
         data.loose = true;
         Self::from_box(data)
     }
@@ -285,7 +299,7 @@ impl Span {
             trace_id: d.trace_id,
             span: d.id,
             remote: false,
-            sampled: true,
+            sampled: d.sampled,
         }))
     }
 
@@ -424,18 +438,22 @@ fn record(level: Level, message: fmt::Arguments<'_>, attributes: &[(&'static str
     }
 }
 
-/// Export an event that is on no span, unless its trace is not kept: then only
-/// if it warns of something, which is worth more than the trace being whole.
+/// Export an event that is on no span. In a trace that is not kept, nor may yet
+/// be, only if it warns of something, which is worth more than the trace being
+/// whole.
 fn event_alone(
     context: Option<Context>,
     level: Level,
     message: fmt::Arguments<'_>,
     attributes: &[(&'static str, &str)],
 ) {
-    if context.is_some_and(|c| !c.sampled) && level > Level::Warn {
-        return;
-    }
-    if WORKER.try_with(|w| w.borrow().exporting).unwrap_or(false) {
+    let wanted = WORKER.try_with(|w| {
+        let w = w.borrow();
+        w.exporting
+            && context
+                .is_none_or(|c| c.sampled || level <= Level::Warn || w.held.contains(c.trace_id))
+    });
+    if wanted.unwrap_or(false) {
         Span::loose(context, level).event_with(level, message, attributes);
     }
 }

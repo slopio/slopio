@@ -50,7 +50,7 @@ An attribute set twice keeps the last value. Log with `info!`, `warn!`, `error!`
 
 A `Context` is a place in a trace. It prints as a W3C `traceparent` header value and parses from one, strictly. `Context::current()` is what to send, and `Span::under` the parsed context joins the caller's trace.
 
-The flag it carries is honoured: a trace its caller does not keep is not recorded here either, and is passed on as such.
+The flag it carries is honoured: a trace its caller keeps is kept here, and one its caller does not is not recorded here either, unless this service [chooses at the end](#keeping-fewer-traces). It is passed on as such.
 
 ## Keeping fewer traces
 
@@ -60,9 +60,24 @@ By default every trace is kept. `Sampling::AtStart` chooses as a trace starts, a
 tracing::set_sampling(Sampling::AtStart { one_in: 100 });
 ```
 
-It can be called at any time, from any thread, on a signal or from an admin route for instance. Traces already started stay as they were chosen; `tracing::sampling()` is what to put back afterwards. The setting only counts for the traces started here: one joined through `Span::under` follows its caller.
+It can be called at any time, from any thread, on a signal or from an admin route for instance. Traces already started stay as they were chosen; `tracing::sampling()` is what to put back afterwards. A trace joined through `Span::under` follows its caller.
 
 A trace that is not kept records nothing and passes its `Context` on. Its `warn!` and `error!` are still exported, on their own, with its trace id. An error only told through `set_error` is not.
+
+`Sampling::AtEnd` also keeps the traces that turn out to matter, whole:
+
+```rust
+tracing::set_sampling(Sampling::AtEnd {
+    one_in: 100,
+    slower_than: Duration::from_millis(500),
+});
+```
+
+One in 100 is kept from its start, as above. The others are recorded in memory, and exported if a warning, an error or a `set_error` is recorded in them, or if they last 500 ms or more; `Duration::MAX` leaves slowness out. This is decided when the last of their open spans ends, or as soon as a span ends with the answer known. Otherwise they are forgotten. A detached task whose spans are still open delays the decision, and one that opens more later follows it.
+
+- **Each worker of each service decides for its own part.** An error in one does not bring back what the others recorded. The services called while a trace is undecided are told it is not kept: with `AtEnd` too, they judge their own part.
+- **The first span should be the request, not the connection.** What it holds is undecided for as long as it is open, and a connection open for long makes everything on it slow.
+- **It costs as much as recording everything**, less the export. Per worker, 8 MiB of ended spans wait for a decision, and one trace takes no more than what is left for the others. What finds no room is counted as lost if its trace is kept.
 
 Kept traces are a sample: they do not count requests.
 
@@ -80,8 +95,8 @@ Telemetry is designed so that you can leave it on in production at the `info` le
 - **No heap allocation per span.** A span holds its text in one buffer, and the worker opens exported spans again. Once warm, nothing is allocated.
 - **Timestamps are free.** Spans and events use the runtime's cached clock, see [time](time.md): what begins and ends in one turn of the event loop lasts 0.
 - **Export is off the hot path.** An ended span is queued on its worker and the exporter runs as an ordinary task on the same thread. Nothing blocks and no lock is taken.
-- **Memory is bounded.** Per worker, 8 MiB of ended spans wait for the collector, and the newest are dropped past that. A span holds 128 attributes, 128 events, 128 links and 64 KiB of text. What is left out is counted and reported.
+- **Memory is bounded.** Per worker, 8 MiB of ended spans wait for the collector, and the newest are dropped past that. `Sampling::AtEnd` holds as much again. A span holds 128 attributes, 128 events, 128 links and 64 KiB of text. What is left out is counted and reported.
 
 ## What is not there yet
 
-A trace cannot yet be kept for how it ended, such as in an error. The OTLP exporter has one setting, the endpoint, over plaintext HTTP/2; a batch that fails or is unanswered after ten seconds is lost. It has no compression, no TLS, no authentication headers, and does not read the standard `OTEL_*` environment variables.
+The OTLP exporter has one setting, the endpoint, over plaintext HTTP/2; a batch that fails or is unanswered after ten seconds is lost. It has no compression, no TLS, no authentication headers, and does not read the standard `OTEL_*` environment variables.

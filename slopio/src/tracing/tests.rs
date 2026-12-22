@@ -509,6 +509,7 @@ fn a_context_crosses_as_a_traceparent() {
 
 #[test]
 fn an_unsampled_caller_is_followed_and_only_warnings_are_kept() {
+    let _alone = sampling_alone(Sampling::All);
     let exporter = Exporter::install();
     let header = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-00";
     let caller: Context = header.parse().unwrap();
@@ -534,6 +535,162 @@ fn an_unsampled_caller_is_followed_and_only_warnings_are_kept() {
     let texts: Vec<_> = kept.iter().map(|e| e.data.str(e.event.message)).collect();
     assert_eq!(texts, ["kept 1", "kept 2"]);
     assert!(kept.iter().all(|e| e.context == Some(caller)));
+}
+
+/// The setting is the process's. Here it only shows on an unsampled caller, so
+/// the tests that have one hold this.
+fn sampling_alone(sampling: Sampling) -> impl Drop {
+    use std::sync::{Mutex, MutexGuard};
+
+    static ALONE: Mutex<()> = Mutex::new(());
+    struct Reset(#[allow(dead_code)] MutexGuard<'static, ()>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            set_sampling(Sampling::All);
+        }
+    }
+    let guard = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+    set_sampling(sampling);
+    Reset(guard)
+}
+
+/// Keeps the roots of the tests running beside.
+fn at_end(slower_than: std::time::Duration) -> Sampling {
+    Sampling::AtEnd {
+        one_in: 1,
+        slower_than,
+    }
+}
+
+fn unsampled_caller(trace: u128) -> Context {
+    Context {
+        trace_id: trace.into(),
+        span: 1.into(),
+        remote: true,
+        sampled: false,
+    }
+}
+
+#[test]
+fn the_sampling_set_is_the_one_read() {
+    use std::time::Duration;
+    for slower_than in [Duration::ZERO, Duration::from_micros(500), Duration::MAX] {
+        let _alone = sampling_alone(at_end(slower_than));
+        assert_eq!(sampling(), at_end(slower_than));
+    }
+}
+
+#[test]
+fn a_held_trace_goes_whole_or_not_at_all() {
+    let _alone = sampling_alone(at_end(std::time::Duration::MAX));
+    let exporter = Exporter::install();
+    for (trace, fails) in [(1, false), (2, true)] {
+        let request = Span::under(unsampled_caller(trace), "request", Level::Info);
+        // Not known to be kept: what the next service is told.
+        assert!(!request.context().unwrap().sampled);
+        request.in_scope(|| {
+            drop(Span::new("first", Level::Info));
+            say("detail");
+            let second = Span::new("second", Level::Info);
+            if fails {
+                second.set_error(format_args!("broken"));
+            }
+        });
+        drop(request);
+    }
+    let batch = exporter.try_next().unwrap();
+    let names: Vec<_> = batch.spans().map(|s| s.name).collect();
+    assert_eq!(names, ["first", "second", "request"]);
+    assert!(batch.spans().all(|s| s.trace_id == 2.into()));
+    assert_eq!(batch.spans().last().unwrap().events.len(), 1);
+    assert!(exporter.try_next().is_none());
+}
+
+#[test]
+fn an_error_with_no_room_left_still_keeps_the_trace() {
+    let _alone = sampling_alone(at_end(std::time::Duration::MAX));
+    let exporter = Exporter::install();
+    Span::under(unsampled_caller(1), "s", Level::Info).in_scope(|| {
+        (0..200).for_each(|_| say("fill"));
+        event(Level::Error, format_args!("one too many"));
+    });
+    assert_eq!(exporter.try_next().unwrap().spans().count(), 1);
+}
+
+#[test]
+fn what_is_held_is_bounded_and_the_loss_told_only_if_kept() {
+    let _alone = sampling_alone(at_end(std::time::Duration::MAX));
+    let exporter = Exporter::install();
+    let text = "x".repeat(60 * 1024);
+    let fill = |request: &Span| {
+        request.in_scope(|| {
+            for _ in 0..300 {
+                Span::new("child", Level::Info).attr_str("k", &text);
+            }
+        });
+    };
+    let first = Span::under(unsampled_caller(1), "first", Level::Info);
+    fill(&first);
+    // Another still finds room, and gives it all back.
+    for trace in 2..20 {
+        let other = Span::under(unsampled_caller(trace), "other", Level::Info);
+        other.in_scope(|| drop(Span::new("child", Level::Info)));
+        fill(&other);
+    }
+    assert!(exporter.try_next().is_none());
+
+    let failed = Span::under(unsampled_caller(30), "failed", Level::Info);
+    failed.in_scope(|| drop(Span::new("child", Level::Info)));
+    failed.set_error(format_args!("broken"));
+    drop(failed);
+    let batch = exporter.try_next().unwrap();
+    assert_eq!((batch.spans().count(), batch.dropped()), (2, 0));
+    drop(batch);
+
+    first.set_error(format_args!("broken"));
+    drop(first);
+    let batch = exporter.try_next().unwrap();
+    let (sent, lost) = (batch.spans().count() as u64, batch.dropped());
+    assert_eq!(sent + lost, 301);
+    // Half of 8 MiB.
+    assert!((50..70).contains(&sent), "{sent}");
+}
+
+#[test]
+fn a_kept_trace_is_remembered_for_what_comes_late() {
+    let _alone = sampling_alone(at_end(std::time::Duration::MAX));
+    let exporter = Exporter::install();
+    let request = Span::under(unsampled_caller(1), "request", Level::Info);
+    let place = request.context().unwrap();
+    request.set_error(format_args!("broken"));
+    drop(request);
+    // As a detached task would.
+    let late = Span::under(place, "late", Level::Info);
+    assert!(late.context().unwrap().sampled);
+    drop(late);
+    assert_eq!(exporter.try_next().unwrap().spans().count(), 2);
+
+    for trace in 2..2000 {
+        Span::under(unsampled_caller(trace), "other", Level::Info).set_error(format_args!("e"));
+    }
+    drop(exporter.try_next());
+    drop(Span::under(place, "too late", Level::Info));
+    assert!(exporter.try_next().is_none());
+}
+
+/// Spans opened under one exporter end under the next.
+#[test]
+fn a_held_span_outlives_its_exporter() {
+    let _alone = sampling_alone(at_end(std::time::Duration::MAX));
+    let exporter = Exporter::install();
+    let old = Span::under(unsampled_caller(1), "old", Level::Info);
+    drop(exporter);
+    let exporter = Exporter::install();
+    let new = Span::under(unsampled_caller(1), "new", Level::Info);
+    drop(old);
+    drop(new);
+    assert!(exporter.try_next().is_none());
+    assert!(WORKER.with_borrow(|w| !w.held.contains(1.into())));
 }
 
 #[cfg(feature = "simulation")]

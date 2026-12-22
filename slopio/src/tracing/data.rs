@@ -172,8 +172,10 @@ pub struct SpanData {
     pub(super) text: String,
     /// Not a span: the carrier of one event recorded outside any.
     pub(super) loose: bool,
-    /// Of the context a loose event has; a span is always sampled.
-    pub(super) context_is_sampled: bool,
+    /// The trace is kept. If not, the worker still has to decide.
+    pub(super) sampled: bool,
+    /// A warning or an error was recorded, even with no room left for it.
+    pub(super) warned: bool,
 }
 
 impl SpanData {
@@ -214,8 +216,14 @@ impl SpanData {
             event_attributes: Vec::new(),
             text: String::new(),
             loose: false,
-            context_is_sampled: true,
+            sampled: true,
+            warned: false,
         }
+    }
+
+    /// It is worth keeping the trace for this alone.
+    pub(super) fn is_alarming(&self) -> bool {
+        self.warned || matches!(self.status, Status::Error(_))
     }
 
     pub(super) fn bytes(&self) -> usize {
@@ -252,6 +260,7 @@ impl SpanData {
         self.dropped_events = 0;
         self.dropped_links = 0;
         self.loose = false;
+        self.warned = false;
     }
 }
 

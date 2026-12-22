@@ -17,7 +17,9 @@ use crate::task::Handle;
 
 use super::collector::Collector;
 use super::context::{Context, Place, in_task};
-use super::data::{Event, SpanData, TraceId};
+use super::data::{Event, SpanData, SpanId, TraceId};
+use super::held::{Ended, Held, Recorded};
+use super::sampling;
 
 /// Memory of the ended spans waiting for the collector, at most: one that
 /// falls behind loses the newest.
@@ -45,6 +47,8 @@ pub(super) struct Worker {
     waiting: usize,
     /// Spans and loose events that found no room there, since the last batch.
     dropped: u64,
+    /// Of traces not decided on yet.
+    pub(super) held: Held,
     /// The last batch's list, emptied, to become `ended` again.
     spare: Vec<Box<SpanData>>,
     /// Where a message is formatted, empty between two.
@@ -61,6 +65,7 @@ thread_local!(pub(super) static WORKER: RefCell<Worker> = const {
         ended: Vec::new(),
         waiting: 0,
         dropped: 0,
+        held: Held::new(),
         spare: Vec::new(),
         scratch: String::new(),
         exporting: false,
@@ -75,15 +80,56 @@ impl Worker {
             self.recycle(data);
             return None;
         }
+        if data.sampled {
+            self.queue(data);
+        } else {
+            match self.held.close(data) {
+                Ended::Held => {}
+                Ended::Kept {
+                    mut records,
+                    last,
+                    lost,
+                } => {
+                    self.dropped += lost;
+                    records.drain(..).for_each(|r| self.queue(r));
+                    self.queue(last);
+                    self.held.give_back(records);
+                }
+                Ended::Forgotten { mut records, last } => {
+                    records.drain(..).for_each(|r| self.recycle(r));
+                    self.recycle(last);
+                    self.held.give_back(records);
+                }
+            }
+        }
+        if self.ended.is_empty() {
+            return None;
+        }
+        self.exporter.take()
+    }
+
+    /// Whether to record a span of a trace that was not kept from its start.
+    pub(super) fn open_unsampled(
+        &mut self,
+        trace_id: TraceId,
+        id: SpanId,
+        start: SystemTime,
+    ) -> Option<Recorded> {
+        if !self.exporting {
+            return None;
+        }
+        self.held.open(trace_id, id, start, sampling::slower_than())
+    }
+
+    fn queue(&mut self, data: Box<SpanData>) {
         let bytes = data.bytes();
         if self.waiting + bytes > MAX_WAITING {
             self.dropped += 1;
             self.recycle(data);
-            return None;
+            return;
         }
         self.waiting += bytes;
         self.ended.push(data);
-        self.exporter.take()
     }
 
     fn recycle(&mut self, mut data: Box<SpanData>) {
@@ -199,7 +245,8 @@ impl Drop for Exporter {
         let left = WORKER.try_with(|w| {
             let mut w = w.borrow_mut();
             w.exporting = false;
-            (w.exporter.take(), w.take())
+            let held = std::mem::replace(&mut w.held, Held::new());
+            (w.exporter.take(), w.take(), held)
         });
         // Dropped outside the borrow: the batch gives its spans back.
         drop(left);
@@ -237,7 +284,7 @@ impl Batch {
                     trace_id: data.trace_id,
                     span: data.parent,
                     remote: data.parent_is_remote,
-                    sampled: data.context_is_sampled,
+                    sampled: data.sampled,
                 }),
                 event,
                 data,

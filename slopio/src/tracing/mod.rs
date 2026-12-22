@@ -28,7 +28,8 @@
 //! # Limits
 //!
 //! Everything a worker keeps is bounded, and what goes past a bound is counted:
-//! what one span holds, the ended spans waiting for the collector, the pool.
+//! what one span holds, the ended spans waiting for the collector or for their
+//! trace to be decided on, the pool.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 // Nothing exports without the feature, so most of it is out of reach.
@@ -37,6 +38,7 @@
 pub mod collector;
 mod context;
 mod data;
+mod held;
 mod id;
 mod level;
 mod macros;

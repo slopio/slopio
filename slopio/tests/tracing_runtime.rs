@@ -20,8 +20,8 @@ use slopio::runtime::select::select;
 use slopio::runtime::time::{Sleep, timeout};
 use slopio::runtime::{RuntimeInner, now, spawn, spawn_next, yield_now};
 use slopio::tracing::{
-    self, Batch, Collector, Context, Instrument, Level, Sampling, Span, SpanData, TraceId, Value,
-    set_sampling, traced,
+    self, Batch, Collector, Context, Instrument, Level, Sampling, Span, SpanData, Status, TraceId,
+    Value, set_sampling, traced,
 };
 
 fn ms(n: u64) -> Duration {
@@ -52,6 +52,8 @@ struct Seen {
     end: SystemTime,
     /// The number each event was given, and when.
     events: Vec<(u64, SystemTime)>,
+    /// It warned or failed.
+    alarming: bool,
 }
 
 /// By the number the program gave them. Events outside a span are numbered
@@ -103,6 +105,8 @@ impl Collector for Keep {
                     .iter()
                     .map(|e| (number(span, e), e.time))
                     .collect(),
+                alarming: matches!(span.status, Status::Error(_))
+                    || span.events.iter().any(|e| e.level == Level::Warn),
             };
             keep(id as u64, seen);
         }
@@ -132,6 +136,7 @@ impl Seen {
             start: time,
             end: time,
             events: Vec::new(),
+            alarming: false,
         }
     }
 }
@@ -144,8 +149,31 @@ struct World {
     random: Cell<u64>,
     numbers: Cell<u64>,
     expected: RefCell<Trace>,
+    holds: RefCell<BTreeMap<[u8; 16], Hold>>,
+    /// Traces forgotten, and kept at their end.
+    decided: Cell<(usize, usize)>,
     /// Blocks not over: the program waits for its detached tasks.
     running: Cell<usize>,
+}
+
+/// A trace whose keeping depends on how it ends.
+struct Hold {
+    slower_than: Duration,
+    /// The span that started it, while open.
+    first: Option<(u64, SystemTime)>,
+    /// Its spans that are open.
+    open: usize,
+    /// What `expected` holds of it, to take back if it is forgotten.
+    numbers: Vec<u64>,
+    kept: bool,
+}
+
+impl Hold {
+    fn is_slow(&self) -> bool {
+        let lasted = |start| now().duration_since(start).unwrap();
+        self.first
+            .is_some_and(|(_, start)| lasted(start) >= self.slower_than)
+    }
 }
 
 /// Where a block of the program is written, whatever ran in between.
@@ -176,23 +204,41 @@ impl World {
         assert_eq!(Context::current(), here.context, "the scope leaked");
     }
 
+    /// In a trace that may still be forgotten, or that was kept at its end.
+    fn with_hold<R>(&self, context: Option<Context>, f: impl FnOnce(&mut Hold) -> R) -> Option<R> {
+        let key = context?.trace_id.to_bytes();
+        self.holds.borrow_mut().get_mut(&key).map(f)
+    }
+
     fn event(&self, here: Here) {
         self.check(here);
         let number = self.number();
-        let level = [Level::Info, Level::Warn][self.draw(2) as usize];
+        let warns = self.draw(6) == 0;
+        let level = if warns { Level::Warn } else { Level::Info };
         tracing::event(level, format_args!("{number}"));
+        let fails = self.draw(12) == 0;
+        if fails {
+            tracing::set_error(format_args!("failed"));
+        }
         let mut expected = self.expected.borrow_mut();
-        let sampled = here.context.is_none_or(|c| c.sampled);
-        match here.span {
-            _ if !sampled && level == Level::Info => {}
-            Some(span) if sampled => {
-                let span = expected.get_mut(&span).unwrap();
-                span.events.push((number, now()));
-            }
-            _ => {
-                expected.insert(number, Seen::loose(here.context, now()));
+        if let Some(seen) = here.span.and_then(|span| expected.get_mut(&span)) {
+            seen.events.push((number, now()));
+            seen.alarming |= warns || fails;
+            return;
+        }
+        let mut context = here.context;
+        if let Some(c) = context.as_mut().filter(|c| !c.sampled) {
+            let held = self.with_hold(here.context, |hold| {
+                hold.numbers.push(number);
+                hold.kept |= warns || hold.is_slow();
+            });
+            // Alone, it says that its trace is not there.
+            c.sampled = held.is_some();
+            if held.is_none() && !warns {
+                return;
             }
         }
+        expected.insert(number, Seen::loose(context, now()));
     }
 
     /// A span opened `here`, and what is inside of it.
@@ -208,32 +254,92 @@ impl World {
             span: Some(number),
             context,
         };
-        let sampled = context.unwrap().sampled;
-        match parent {
-            // The one time the setting counts.
-            None => assert_eq!(sampled, tracing::sampling() == Sampling::All),
-            Some(parent) => assert_eq!(sampled, parent.sampled),
-        }
+        let (at_start, slower_than) = match tracing::sampling() {
+            Sampling::All => (true, None),
+            Sampling::AtStart { one_in } => (one_in == 1, None),
+            Sampling::AtEnd {
+                one_in,
+                slower_than,
+            } => (one_in == 1, Some(slower_than)),
+            _ => unreachable!(),
+        };
+        let mut sampled = parent.map_or(at_start, |p| p.sampled);
+        let mut recorded = sampled;
         if !sampled {
+            let held = self.with_hold(context, |hold| {
+                if !hold.kept {
+                    hold.open += 1;
+                    hold.numbers.push(number);
+                }
+                hold.kept
+            });
+            sampled = held == Some(true);
+            recorded = held.is_some() || slower_than.is_some();
+            if let (None, Some(slower_than)) = (held, slower_than) {
+                let hold = Hold {
+                    slower_than,
+                    first: Some((number, now())),
+                    open: 1,
+                    numbers: vec![number],
+                    kept: false,
+                };
+                let key = context.unwrap().trace_id.to_bytes();
+                self.holds.borrow_mut().insert(key, hold);
+            }
+        }
+        assert_eq!(context.unwrap().sampled, sampled);
+        if !recorded {
             assert!(parent.is_none() || context == parent);
             return (span, inside);
         }
+        assert_ne!(context, parent);
         let seen = Seen {
-            context,
-            parent,
+            context: context.map(kept),
+            parent: parent.map(kept),
             start: now(),
             end: SystemTime::UNIX_EPOCH,
             events: Vec::new(),
+            alarming: false,
         };
         self.expected.borrow_mut().insert(number, seen);
         (span, inside)
     }
 
-    /// The span is over, if it was kept at all.
+    /// The span is over, if it was recorded at all.
     fn ended(&self, here: Here) {
-        if let Some(seen) = self.expected.borrow_mut().get_mut(&here.span.unwrap()) {
-            seen.end = now();
+        let number = here.span.unwrap();
+        let mut expected = self.expected.borrow_mut();
+        let Some(seen) = expected.get_mut(&number) else {
+            return;
+        };
+        seen.end = now();
+        if here.context.unwrap().sampled {
+            return;
         }
+        let forgotten = self.with_hold(here.context, |hold| {
+            hold.kept |= seen.alarming || hold.is_slow();
+            hold.first.take_if(|(first, _)| *first == number);
+            hold.open -= 1;
+            (hold.open == 0 && !hold.kept).then(|| std::mem::take(&mut hold.numbers))
+        });
+        let (mut lost, mut won) = self.decided.get();
+        if let Some(numbers) = forgotten.expect("held until its last span") {
+            numbers.iter().for_each(|n| drop(expected.remove(n)));
+            let key = here.context.unwrap().trace_id.to_bytes();
+            self.holds.borrow_mut().remove(&key);
+            lost += 1;
+        } else {
+            won += usize::from(self.with_hold(here.context, |h| h.open == 0) == Some(true));
+        }
+        self.decided.set((lost, won));
+    }
+}
+
+/// As the collector sees it, whatever was known when it was read.
+fn kept(context: Context) -> Context {
+    Context {
+        sampled: true,
+        ..context
     }
 }
 
@@ -299,7 +405,13 @@ async fn step(world: &Rc<World>, here: Here, depth: u32) {
     // While spans are open. All or none: the trace ids are not the seed's.
     if world.draw(8) == 0 {
         let one_in = u32::from(world.draw(3) > 0);
-        set_sampling(Sampling::AtStart { one_in });
+        set_sampling(match world.draw(4) {
+            0 => Sampling::AtStart { one_in },
+            n => Sampling::AtEnd {
+                one_in: one_in * world.draw(2) as u32,
+                slower_than: [ms(30), ms(150), Duration::MAX][n as usize - 1],
+            },
+        });
     }
     match world.draw(kinds) {
         0 => world.event(here),
@@ -356,7 +468,8 @@ async fn step(world: &Rc<World>, here: Here, depth: u32) {
     }
 }
 
-fn run(seed: u64) -> usize {
+/// How many records it made, traces it forgot, and kept at their end.
+fn run(seed: u64) -> [usize; 3] {
     set_sampling(Sampling::All);
     let mut keep = Keep::default();
     keep.delay = ms(seed % 3 * 20);
@@ -368,6 +481,8 @@ fn run(seed: u64) -> usize {
             random: Cell::new(seed),
             numbers: Cell::new(0),
             expected: Default::default(),
+            holds: Default::default(),
+            decided: Default::default(),
             running: Cell::new(0),
         });
         traced(keep, async move {
@@ -404,7 +519,8 @@ fn run(seed: u64) -> usize {
             .values()
             .all(|s| s.context.is_none_or(|c| c.trace_id != TraceId::INVALID))
     );
-    trace.len()
+    let (forgotten, kept) = world.decided.get();
+    [trace.len(), forgotten, kept]
 }
 
 #[test]
@@ -415,14 +531,18 @@ fn a_random_program_is_traced_as_it_ran() {
         return;
     }
     let seeds = if cfg!(miri) { 12 } else { 3000 };
-    let mut records = 0;
+    let mut total = [0; 3];
     for seed in 0..seeds {
         let ran = std::panic::catch_unwind(|| run(seed));
-        records += ran.unwrap_or_else(|_| panic!("replay with TRACE_SEED={seed}"));
+        let ran = ran.unwrap_or_else(|_| panic!("replay with TRACE_SEED={seed}"));
+        total.iter_mut().zip(ran).for_each(|(t, n)| *t += n);
     }
+    let [records, forgotten, kept] = total;
+    let seeds = seeds as usize;
+    assert!(records > seeds * 5, "programs too small: {records}");
     assert!(
-        records > seeds as usize * 10,
-        "programs too small: {records}"
+        cfg!(miri) || forgotten.min(kept) > seeds / 10,
+        "too few decided at their end: {forgotten} forgotten, {kept} kept"
     );
 }
 

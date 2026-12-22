@@ -20,8 +20,8 @@ pub struct Context {
     pub span: SpanId,
     /// Read from a `traceparent`: the span is another process's.
     pub remote: bool,
-    /// The trace is kept, see [`Sampling`](super::Sampling); if not, nothing it
-    /// goes through should record it.
+    /// The trace is kept, see [`Sampling`](super::Sampling). If not, it may still
+    /// be by some of what it goes through, each on its own.
     pub sampled: bool,
 }
 

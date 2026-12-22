@@ -73,6 +73,19 @@ fn unsampled() {
     Span::under(caller, "s", Level::Error).in_scope(large);
 }
 
+/// A request and four spans in it, forgotten or kept as they end.
+fn held(fails: bool) {
+    thread_local!(static TRACE: std::cell::Cell<u128> = const { std::cell::Cell::new(1) });
+    let trace = TRACE.replace(TRACE.get() + 1);
+    let request = Span::under(unsampled_caller(trace), "s", Level::Error);
+    request.in_scope(|| (1..HELD).for_each(|_| dynamic()));
+    if fails {
+        request.set_error(format_args!("broken"));
+    }
+}
+
+const HELD: u64 = 5;
+
 struct Discard;
 
 impl Collector for Discard {
@@ -91,9 +104,15 @@ fn loose() {
 
 #[test]
 fn a_warm_worker_exports_spans_without_allocating() {
+    let _alone = sampling_alone(Sampling::All);
     crate::runtime::main_thread(traced(Discard, async {
         for f in [plain, dynamic, large, formatted, burst, loose, unsampled] {
             let (calls, ..) = crate::spawn(measure(1000, 1, f)).await;
+            assert_eq!(calls, 0.0);
+        }
+        set_sampling(at_end(std::time::Duration::MAX));
+        for f in [|| held(false), || held(true)] {
+            let (calls, ..) = crate::spawn(measure(5000, HELD, f)).await;
             assert_eq!(calls, 0.0);
         }
     }));
@@ -103,6 +122,7 @@ fn a_warm_worker_exports_spans_without_allocating() {
 #[test]
 #[ignore = "a number to compare, not an assertion"]
 fn span_cost() {
+    let _alone = sampling_alone(Sampling::All);
     crate::runtime::main_thread(traced(Discard, async {
         let cases: [(&str, fn(), u64); 7] = [
             ("static", plain, 1),
@@ -115,6 +135,15 @@ fn span_cost() {
         ];
         for (name, f, spans) in cases {
             let (calls, bytes, ns) = crate::spawn(measure(300_000 / spans, spans, f)).await;
+            println!("{name:<20} {calls:>5.2} alloc {bytes:>6.0} B {ns:>6.0} ns");
+        }
+        set_sampling(at_end(std::time::Duration::MAX));
+        let cases: [(&str, fn()); 2] = [
+            ("held, forgotten", || held(false)),
+            ("held, kept", || held(true)),
+        ];
+        for (name, f) in cases {
+            let (calls, bytes, ns) = crate::spawn(measure(60_000, HELD, f)).await;
             println!("{name:<20} {calls:>5.2} alloc {bytes:>6.0} B {ns:>6.0} ns");
         }
     }));
