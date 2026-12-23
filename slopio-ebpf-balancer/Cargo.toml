@@ -4,7 +4,8 @@ description = "An eBPF SO_REUSEPORT program that keeps each QUIC connection on t
 keywords = ["ebpf", "quic", "reuseport", "io-uring"]
 categories = ["network-programming", "os::linux-apis"]
 readme = "README.md"
-version.workspace = true
+# Its own: it has not changed since, and slopio asks for a 0.1.
+version = "0.1.1"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true

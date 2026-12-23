@@ -12,7 +12,7 @@ repository.workspace = true
 name = "hot_reload"
 
 [dependencies]
-slopio = { path = "../slopio", version = "0.1.1" }
+slopio = { path = "../slopio", version = "0.2.0" }
 
 [features]
 # The tests run on slopio's simulated ring. A feature rather than a

@@ -21,7 +21,7 @@ Experimental. The API changes between 0.x versions, and some subsystems are stub
 
 ```toml
 [dependencies]
-slopio = "0.1"
+slopio = "0.2"
 ```
 
 `main_thread` runs one event loop on the current thread; `thread_per_core` runs one per core, with the workers able to [message each other](docs/messaging.md). When threads do different jobs, a [topology](docs/topology.md) gives each kind its own CPUs and ring settings.
