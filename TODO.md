@@ -34,13 +34,6 @@ Found by the review of commits a9a5d14..505fc55. None is high severity.
   output is `io::Result<usize>`, unlike `socket_send`, which hands the buffer
   back. Return `(io::Result<usize>, B)` if callers pool their buffers.
 
-## Pre-existing bugs found during the review
-
-- [ ] **`Process::wait` does not close stdin before waiting**
-  (`processes/spawn.rs`): it binds `..`, so `stdin` stays in the partly moved
-  `self` and drops only after the `await`. `wait()` on `cat` without
-  `close_stdin()` hangs, although the doc says it sends EOF.
-
 ## Found by the runtime review of 2026-11-10
 
 Line numbers are as of commit 2fbf8fa. Each was reproduced on a real ring

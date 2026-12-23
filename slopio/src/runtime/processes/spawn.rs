@@ -146,10 +146,13 @@ impl Process {
         match self {
             Self::Running {
                 pid,
+                stdin,
                 stdout,
                 stderr,
                 ..
             } => {
+                // Bound and dropped here: left in `self`, it would outlive the await.
+                drop(stdin);
                 let status = WaitProcess::from_pid(pid).await?;
                 Ok(Self::Finished {
                     status,

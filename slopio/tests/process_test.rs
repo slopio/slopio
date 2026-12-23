@@ -118,6 +118,21 @@ fn test_pipe_ping_pong() {
     });
 }
 
+/// `cat` only exits at the end of its input: `wait` has to close stdin itself.
+#[test]
+fn wait_closes_stdin_so_a_child_reading_it_ends() {
+    main_thread(async {
+        let proc = Process::new("cat", &[]).unwrap();
+        match select(proc.wait(), Sleep::during(Duration::from_secs(3))).await {
+            SelectResult::First(finished) => {
+                let code = unwrap_finished(finished.unwrap()).into_result().unwrap();
+                assert_eq!(code, 0);
+            }
+            SelectResult::Second(()) => panic!("cat never saw the end of its input"),
+        }
+    });
+}
+
 #[test]
 fn test_pipe_byte_by_byte() {
     main_thread(async {
