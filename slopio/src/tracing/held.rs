@@ -210,6 +210,15 @@ impl Held {
         self.traces.get_or_insert_default().remove(&oldest);
     }
 
+    /// The size the table of traces ends at. Full, it grows once more when the
+    /// marks its removals leave have used it up, at a moment its random hashing
+    /// decides; from twice what it holds, it clears them in place.
+    #[cfg(test)]
+    pub(super) fn grow_to_the_last(&mut self) {
+        let traces = self.traces.get_or_insert_default();
+        traces.reserve(2 * (MAX_REMEMBERED + 1));
+    }
+
     /// The list of an [`Ended`], emptied.
     pub(super) fn give_back(&mut self, mut records: Vec<Box<SpanData>>) {
         if records.capacity() > 0 && self.lists.len() < MAX_LISTS {

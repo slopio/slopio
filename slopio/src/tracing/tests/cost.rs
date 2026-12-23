@@ -111,11 +111,9 @@ fn a_warm_worker_exports_spans_without_allocating() {
             assert_eq!(calls, 0.0);
         }
         set_sampling(at_end(std::time::Duration::MAX));
-        // The table of remembered traces grows a last time once full, when the
-        // marks its removals leave have used it up: after 3,700 to 5,200 traces,
-        // as its random hashing has it. The warm-up has to outlast that.
+        WORKER.with_borrow_mut(|w| w.held.grow_to_the_last());
         for f in [|| held(false), || held(true)] {
-            let (calls, ..) = crate::spawn(measure(10_000, HELD, f)).await;
+            let (calls, ..) = crate::spawn(measure(5000, HELD, f)).await;
             assert_eq!(calls, 0.0);
         }
     }));
