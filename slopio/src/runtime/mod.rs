@@ -3,6 +3,7 @@ use std::collections::VecDeque;
 use std::pin::pin;
 use std::sync::Arc;
 use std::task::{Context, RawWaker, RawWakerVTable, Waker};
+use std::time::Duration;
 
 use crate::io_driver::{
     BufRingSet, Endpoint, ErasedMessage, Header, IODriver, Message, PeerMessage,
@@ -20,6 +21,7 @@ pub mod processes;
 pub mod repeat;
 pub mod retry;
 pub mod select;
+pub mod shutdown;
 pub mod signals;
 pub mod time;
 
@@ -57,6 +59,10 @@ pub async fn yield_now() {
 
     YieldNow(false).await
 }
+
+/// How long a runtime that ends waits for the kernel to answer its cancels.
+/// Only a zero-copy send to a peer that stopped reading takes long.
+const CANCEL_WAIT: Duration = Duration::from_secs(1);
 
 scoped_thread_local!(pub(crate) static TASK_LIST: TaskList);
 scoped_thread_local!(pub(crate) static TIME_DRIVER: TimeDriver);
@@ -212,11 +218,8 @@ impl RuntimeInner {
                                         if self.io_driver.has_pending_sqes() {
                                             self.io_driver.submit();
                                         }
-                                        // A cancel always gets its answer, so this ends.
-                                        while self.io_driver.cancelled_in_flight() > 0 {
-                                            self.io_driver.submit_and_wait();
-                                            self.io_driver.process_completion_queue();
-                                        }
+                                        self.reap_tasks();
+                                        self.wait_cancelled();
                                         self.io_driver.wait_sq_drained();
                                         return output;
                                     }
@@ -258,6 +261,44 @@ impl RuntimeInner {
         }
         drop(installed);
         output
+    }
+}
+
+impl RuntimeInner {
+    /// Drops every task that can be reached: those queued, those parked on the
+    /// driver or a timer, and those that dropping these wakes. Their operations
+    /// are cancelled. A task parked on a channel nobody else holds is leaked.
+    #[cold]
+    fn reap_tasks(&self) {
+        let parked = self.io_driver.op_wakers();
+        let parked = parked.chain(self.io_driver.inbox_wakers());
+        for waker in parked.chain(self.time_driver.wakers()) {
+            waker.wake_by_ref();
+        }
+        while let Some(task) = self.tasks.pop() {
+            task.reap();
+        }
+    }
+
+    /// Waits until the kernel is done with every cancelled operation, up to
+    /// [`CANCEL_WAIT`]; what it still holds then is leaked.
+    #[cold]
+    fn wait_cancelled(&self) {
+        let start = self.time_driver.instant();
+        while self.io_driver.cancelled_in_flight() > 0 {
+            let left = CANCEL_WAIT.saturating_sub(self.time_driver.instant() - start);
+            if left.is_zero() {
+                self.io_driver.leak_cancelled();
+                break;
+            }
+            self.io_driver.push_wakeup_timeout(left);
+            self.io_driver.submit_and_wait();
+            self.io_driver.process_completion_queue();
+        }
+        // Closes, and what a dropped task sent.
+        if self.io_driver.has_pending_sqes() {
+            self.io_driver.submit();
+        }
     }
 }
 

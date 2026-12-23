@@ -46,6 +46,9 @@ mod sampling;
 mod span;
 mod worker;
 
+#[cfg(feature = "tracing")]
+pub(crate) use worker::is_exporter;
+
 pub use collector::Collector;
 pub use collector::console::ConsoleCollector;
 #[cfg(feature = "local_debug_collector")]

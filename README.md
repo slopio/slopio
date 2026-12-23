@@ -32,6 +32,7 @@ slopio = "0.1"
 - [Ways of doing I/O](docs/io-model.md). Owned buffers, provided rings, multishot, registered and zero-copy, and why there is no single interface.
 - [Streams and backpressure](docs/streams.md). How multishot accept and receive pause a fast peer and resume on their own.
 - [Cancelling I/O](docs/cancellation.md). What dropping a future guarantees and what it does not.
+- [Ending the runtime](docs/shutdown.md). What happens to the tasks still running when the root future returns, and how to let them finish.
 - [Time and timers](docs/time.md). Sleeps, timeouts, which durations are served, resolution, and why reading the clock is free.
 - [Messaging between workers](docs/messaging.md). Raw, typed, shared and request/reply messages over `MSG_RING`.
 - [Topology](docs/topology.md). Groups of threads with their own CPUs and ring options, `SQPOLL` included, next to the per-core workers.

@@ -158,6 +158,10 @@ required-features = ["simulation"]
 name = "dst_signals"
 required-features = ["simulation"]
 
+[[test]]
+name = "shutdown_grace"
+required-features = ["simulation"]
+
 # Runs the topology in `main`: a harness thread that does not block the
 # signals would be picked to receive one, and die of it.
 [[test]]

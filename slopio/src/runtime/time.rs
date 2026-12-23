@@ -248,6 +248,18 @@ impl TimeDriver {
         }
     }
 
+    /// The clock's current time, not the pass's.
+    pub(crate) fn instant(&self) -> Instant {
+        self.clock.now()
+    }
+
+    /// The wakers of the timers armed and not fired.
+    pub(crate) fn wakers(&self) -> impl Iterator<Item = &Waker> {
+        let wheel = unsafe { &*self.wheel.get() };
+        let fixed_5s = unsafe { &*self.fixed_5s.get() };
+        wheel.wakers().chain(fixed_5s.wakers())
+    }
+
     /// Time from now until any store has something to do, zero if it is due, or
     /// None if nothing is armed. This is what the event loop blocks on when it
     /// runs out of work.

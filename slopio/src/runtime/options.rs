@@ -1,6 +1,7 @@
 //! What a runtime is created with, and the copy each thread keeps of it.
 
 use std::cell::Cell;
+use std::time::Duration;
 
 use crate::io_driver::RingOptions;
 
@@ -9,13 +10,17 @@ use crate::io_driver::RingOptions;
 pub struct RuntimeOptions {
     pub ring: RingOptions,
     pub net: NetOptions,
+    /// How long the tasks still working when the root future returns may take
+    /// to finish, up to an hour. Zero, the default, waits for none. Whatever is
+    /// left after that is cancelled, see [`with_grace`](super::shutdown::with_grace).
+    pub shutdown_grace: Duration,
 }
 
 impl From<RingOptions> for RuntimeOptions {
     fn from(ring: RingOptions) -> Self {
         Self {
             ring,
-            net: NetOptions::default(),
+            ..Self::default()
         }
     }
 }
@@ -43,6 +48,7 @@ pub struct ThreadOptions {
     pub cpu: Option<usize>,
     pub ring: RingOptions,
     pub net: NetOptions,
+    pub shutdown_grace: Duration,
 }
 
 impl ThreadOptions {
@@ -55,11 +61,18 @@ impl ThreadOptions {
             !options.net.steer_connections || cpu.is_some(),
             "steer_connections needs a thread pinned to a CPU: only a topology's threads are"
         );
+        assert!(
+            options.shutdown_grace <= crate::timers::MAX_DURATION,
+            "shutdown_grace is at most {:?}, not {:?}",
+            crate::timers::MAX_DURATION,
+            options.shutdown_grace,
+        );
         Self {
             thread_id,
             cpu,
             ring: options.ring,
             net: options.net,
+            shutdown_grace: options.shutdown_grace,
         }
     }
 

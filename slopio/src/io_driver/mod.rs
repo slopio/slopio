@@ -349,20 +349,20 @@ impl MultiOpState {
         }
     }
 
-    fn wake(&self) {
+    fn waker(&self) -> Option<&Waker> {
         match self {
-            MultiOpState::Init { .. } => {}
-            MultiOpState::Sent { waker, .. } => {
-                waker.wake_by_ref();
-            }
-            MultiOpState::Paused { waker, .. } => {
-                waker.wake_by_ref();
-            }
-            MultiOpState::TringToPause { waker, .. } => {
-                waker.wake_by_ref();
-            }
-            MultiOpState::Cancelled { .. } => {}
-            MultiOpState::AcceptCancelled { .. } => {}
+            MultiOpState::Sent { waker, .. }
+            | MultiOpState::Paused { waker, .. }
+            | MultiOpState::TringToPause { waker, .. } => Some(waker),
+            MultiOpState::Init { .. }
+            | MultiOpState::Cancelled { .. }
+            | MultiOpState::AcceptCancelled { .. } => None,
+        }
+    }
+
+    fn wake(&self) {
+        if let Some(waker) = self.waker() {
+            waker.wake_by_ref();
         }
     }
 }
@@ -845,6 +845,36 @@ impl IODriver {
         for (_, op) in slab.0.iter() {
             op.wake();
         }
+    }
+
+    /// The wakers of what waits on an operation or a peer's reply.
+    pub(crate) fn op_wakers(&self) -> impl Iterator<Item = &Waker> {
+        let single = unsafe { &*self.slab.get() };
+        let multi = unsafe { &*self.multishot_slab.get() };
+        let replies = unsafe { &*self.reply_slab.get() };
+        let single = single.0.iter().filter_map(|(_, op)| op.waker());
+        let multi = multi.0.iter().filter_map(|(_, op)| op.waker());
+        let replies = replies.iter().filter_map(|(_, slot)| match slot {
+            ReplySlot::Waiting(waker) => waker.as_ref(),
+            _ => None,
+        });
+        single.chain(multi).chain(replies)
+    }
+
+    /// The wakers of what waits for the next peer message or signal.
+    pub(crate) fn inbox_wakers(&self) -> impl Iterator<Item = &Waker> {
+        let peer = unsafe { &*self.peer_inbox.get() }.waker.as_ref();
+        let msg = unsafe { &*self.msg_inbox.get() }.waker.as_ref();
+        let signal = unsafe { &*self.signal_inbox.get() }.waker.as_ref();
+        [peer, msg, signal].into_iter().flatten()
+    }
+
+    /// Give up on the cancels the kernel has not answered: what each op holds
+    /// is leaked, since the kernel may still use it.
+    #[cold]
+    pub(crate) fn leak_cancelled(&self) {
+        std::mem::forget(std::mem::take(unsafe { &mut *self.slab.get() }));
+        std::mem::forget(std::mem::take(unsafe { &mut *self.multishot_slab.get() }));
     }
 
     /// Hand an OS signal to this worker's `Signals` stream, or apply the
@@ -1851,6 +1881,19 @@ enum SingleOpState {
         #[allow(dead_code)]
         keepalive: Option<CancelKeepalive>,
     },
+}
+
+impl SingleOpState {
+    fn waker(&self) -> Option<&Waker> {
+        match self {
+            Self::Sent(waker) | Self::Notif { waker, .. } => Some(waker),
+            Self::Init
+            | Self::Ended(_)
+            | Self::LinkedSent(_)
+            | Self::Cancelled { .. }
+            | Self::CancelledOpen { .. } => None,
+        }
+    }
 }
 
 /// Type-safe slab for single-shot operations, keyed by `OneshotToken`.

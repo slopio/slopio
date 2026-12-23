@@ -94,6 +94,10 @@ impl Nodes {
         }
     }
 
+    pub(super) fn wakers(&self) -> impl Iterator<Item = &Waker> {
+        self.nodes.iter().filter_map(|node| node.waker.as_ref())
+    }
+
     pub(super) fn live(&self) -> usize {
         self.live
     }

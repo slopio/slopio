@@ -12,6 +12,8 @@
 //!   cargo +nightly miri test -p slopio --features simulation --test cancellation
 //! ```
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::Duration;
 
 use slopio::deterministic_testing::{
@@ -297,45 +299,75 @@ fn a_stream_dropped_mid_batch_gives_the_ring_its_buffers_back() {
     assert_eq!(held, 2, "the ring should have both buffers back");
 }
 
-/// A runtime that ends with a task still parked leaks that task.
-///
-/// Passes on its own terms — `block_on` returns, nothing hangs — but under
-/// Miri it reports two leaks: the `TypedTask` box and the buffer the parked
-/// read owns. A parked task is kept alive by the waker the driver holds, not
-/// by the `TaskList`, so consuming the runtime never reclaims it.
-///
-/// Ignored rather than deleted because the fix is a design decision and not an
-/// oversight: tearing down a task whose op is in flight means cancelling and
-/// draining first, which is exactly what the per-future keepalive does and
-/// what no one does for a whole task at shutdown. Freeing it outright would
-/// trade this leak for the use-after-free the keepalive exists to prevent.
-///
-/// ```text
-/// cargo test --features simulation --test cancellation -- --ignored
-/// ```
+/// Sets its flag when dropped.
+struct Dropped(Rc<Cell<bool>>);
+
+impl Drop for Dropped {
+    fn drop(&mut self) {
+        self.0.set(true);
+    }
+}
+
+/// Under Miri this also checks that neither the task nor its buffer leaks.
 #[test]
-#[ignore = "documents a known shutdown leak; Miri fails it by design"]
-fn a_task_still_parked_on_a_read_leaks_it() {
+fn a_task_still_parked_on_a_read_is_cancelled_when_the_runtime_ends() {
     let (fake, handle) = simulated();
     let socket = simulated_socket();
+    let fd = socket.fd();
+    let dropped = Rc::new(Cell::new(false));
+    let guard = Dropped(dropped.clone());
 
     // Nothing scripted: this read parks and never completes.
-    let done = RuntimeInner::simulated(fake).block_on::<(), _>(
+    RuntimeInner::simulated(fake).block_on::<(), _>(
         async move {
             spawn(async move {
-                let (result, _buf) = socket_recv(&socket, vec![0u8; 32]).await;
-                result
+                let _guard = guard;
+                socket_recv(&socket, vec![0u8; 32]).await.0
             });
-
-            // The spawned task is still on the ring when this returns, so the
-            // runtime tears down around an op in flight and a buffer the ring
-            // still points into.
             Sleep::during(Duration::from_millis(1)).await;
-            true
         },
         |run| run(),
     );
 
-    assert!(done);
-    let _ = handle.inflight();
+    assert!(dropped.get(), "the task outlived its runtime");
+    assert!(handle.inflight().is_empty(), "{:?}", handle.inflight());
+    assert!(!is_open(fd), "the fd outlived the run");
+}
+
+/// Reached one through the other: a sleep, the task awaiting it, one waiting
+/// for a message from the last, and one never polled.
+#[test]
+fn tasks_waiting_on_each_other_all_end_with_the_runtime() {
+    let (fake, _handle) = simulated();
+    let flags: [Rc<Cell<bool>>; 4] = Default::default();
+    let mut guards = flags.clone().map(|f| Some(Dropped(f)));
+    let [asleep, awaiting, receiving, unpolled] = guards.each_mut().map(|g| g.take().unwrap());
+
+    let kept = RuntimeInner::simulated(fake).block_on::<(), _>(
+        async move {
+            let (tx, rx) = slopio::channels::unbounded_channel::<u32>();
+            let sleeper = spawn(async move {
+                let _guard = asleep;
+                Sleep::during(Duration::from_secs(60)).await;
+            });
+            // Its handle leaves the runtime: the task must stay valid under it.
+            let awaiter = spawn(async move {
+                let _held = (awaiting, tx);
+                sleeper.await;
+            });
+            spawn(async move {
+                let _guard = receiving;
+                rx.recv().await;
+            });
+            Sleep::during(Duration::from_millis(1)).await;
+            spawn(async move {
+                let _guard = unpolled;
+            });
+            awaiter
+        },
+        |run| run(),
+    );
+    drop(kept);
+
+    assert_eq!(flags.map(|f| f.get()), [true; 4]);
 }

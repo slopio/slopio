@@ -126,6 +126,11 @@ impl TimeWheel {
         Self::new_at(Instant::now())
     }
 
+    /// The wakers of the timers still armed.
+    pub(crate) fn wakers(&self) -> impl Iterator<Item = &Waker> {
+        self.nodes.wakers()
+    }
+
     /// A wheel whose time starts at a caller-supplied instant, for a clock
     /// that [`tick_at`](Self::tick_at) will keep driving.
     #[must_use]

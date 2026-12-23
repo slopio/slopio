@@ -99,7 +99,7 @@ While it runs, each steering thread counts the connections it accepts, and how m
 
 ## Options
 
-Each group, and `per_core`, gets a `RuntimeOptions`: `ring`, the ring's setup, and `net`, how the thread's sockets are set up. A plain `RingOptions` is accepted where a `RuntimeOptions` is expected, with the default `net`.
+Each group, and `per_core`, gets a `RuntimeOptions`. Two of its fields are `ring`, the ring's setup, and `net`, how the thread's sockets are set up. A plain `RingOptions` is accepted where a `RuntimeOptions` is expected, with the defaults for the rest. Its third field, `shutdown_grace`, is how long the thread's tasks may take to finish once its root future returns, see [ending the runtime](shutdown.md).
 
 | `net` field | Default | Effect |
 |-------------|---------|--------|

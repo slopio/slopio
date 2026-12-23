@@ -3,6 +3,7 @@ use std::thread::JoinHandle;
 
 use crate::io_driver::BufRingSet;
 use crate::runtime::peers::PeerTable;
+use crate::runtime::shutdown::with_grace;
 use crate::runtime::{RuntimeInner, RuntimeOptions};
 
 use super::WorkerContext;
@@ -82,6 +83,8 @@ where
         fut.await
     };
     let sq_cpu = sq_cpu.map(|cpu| cpu as u32);
-    RuntimeInner::with_peers(n, cpu, peers, options, sq_cpu)
-        .block_on::<R, _>(telemetry.run(fut), |run| run())
+    RuntimeInner::with_peers(n, cpu, peers, options, sq_cpu).block_on::<R, _>(
+        telemetry.run(with_grace(options.shutdown_grace, fut)),
+        |run| run(),
+    )
 }

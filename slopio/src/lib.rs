@@ -42,6 +42,7 @@ pub mod __private {
 mod telemetry;
 pub mod topology;
 
+use runtime::shutdown::with_grace;
 use telemetry::{DEFAULT_TELEMETRY, Telemetry};
 pub use topology::{Threads, Topology, WorkerContext};
 
@@ -88,7 +89,10 @@ fn main_thread_on<R: BufRingSet, T: Telemetry, F: Future>(
     f: F,
 ) -> F::Output {
     ignore_sigpipe();
-    RuntimeInner::with_options(options).block_on::<R, _>(telemetry.run(f), |run| run())
+    RuntimeInner::with_options(options).block_on::<R, _>(
+        telemetry.run(with_grace(options.shutdown_grace, f)),
+        |run| run(),
+    )
 }
 
 /// Set `SIGPIPE`'s disposition to `SIG_IGN` for the whole process.

@@ -17,6 +17,7 @@ use slopio::deterministic_testing::{FakeRing, FakeRingHandle, ReadEvent, simulat
 use slopio::io_driver::operations::sockets::recv::socket_recv;
 use slopio::runtime::join::join;
 use slopio::runtime::select::select;
+use slopio::runtime::shutdown::with_grace;
 use slopio::runtime::time::{Sleep, timeout};
 use slopio::runtime::{RuntimeInner, now, spawn, spawn_next, yield_now};
 use slopio::tracing::{
@@ -582,10 +583,9 @@ fn a_second_runtime_starts_from_nothing() {
     }
 }
 
-/// The runtime abandons a task still parked when it stops, and its span: the
-/// leak is documented, hence no Miri.
+/// The runtime cancels a task still parked when it stops, too late for its
+/// span to be exported.
 #[test]
-#[cfg_attr(miri, ignore)]
 fn a_span_still_open_at_the_end_is_not_exported() {
     let _alone = alone();
     let keep = Keep::default();
@@ -598,6 +598,36 @@ fn a_span_still_open_at_the_end_is_not_exported() {
         })
     });
     assert!(trace.take().into_keys().eq([2]));
+}
+
+/// The export waits for the grace period, not the other way round: its metrics
+/// timer is always armed.
+#[test]
+fn a_span_that_ends_in_the_grace_period_is_exported() {
+    struct Metered(Keep);
+
+    impl Collector for Metered {
+        async fn export(&mut self, batch: &Batch) {
+            self.0.export(batch).await;
+        }
+
+        fn metrics_every(&self) -> Option<Duration> {
+            Some(ms(600_000))
+        }
+    }
+
+    let _alone = alone();
+    let keep = Keep::default();
+    let trace = keep.trace.clone();
+    let took = on_runtime(0, |handle| async move {
+        let root = async {
+            drop(spawn(Sleep::during(ms(1_000)).instrument(numbered(1))));
+        };
+        traced(Metered(keep), with_grace(ms(30_000), root)).await;
+        handle.clock().unwrap().elapsed()
+    });
+    assert!(trace.take().into_keys().eq([1]));
+    assert!(took < ms(2_000), "the exporter held the runtime: {took:?}");
 }
 
 /// What it was exporting goes with it, and the thread can export again.

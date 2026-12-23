@@ -17,6 +17,6 @@ What cancellation does not give you:
 - **Partial progress is unknown.** A cancelled send may have transmitted some, all or none of its bytes. If you need to know, wait for the completion instead of cancelling, or use a protocol that tolerates it.
 - **Cancellation is asynchronous.** Dropping the future submits the cancel; the kernel acknowledges it on a later turn of the event loop. You do not need to wait for anything, but the resources are released slightly after the drop, not at the drop.
 
-## A known gap
+## When the runtime ends
 
-A task that is parked on an I/O operation when the runtime shuts down is not cancelled: its operation and its buffer are leaked. The runtime abandons them rather than closing descriptors the kernel may still be using. Close your streams and let your tasks finish before returning from the root future if this matters to you.
+A task still running when the root future returns is dropped, which cancels its operation like any other drop. To let tasks finish first, see [ending the runtime](shutdown.md).

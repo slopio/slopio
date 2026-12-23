@@ -56,12 +56,8 @@ Smaller:
 ## Open audit items
 
 ### Structural
-- [ ] **Clean shutdown (A5 + C1).** Tasks still parked when `block_on` returns
-  leak, with their ops and buffers (repro: ignored test
-  `a_task_still_parked_on_a_read_leaks_it`). Ops already cancelled are waited
-  out before returning, so their keepalive and parked fd are safe. Cancel the
-  others too and drain the CQ before closing, reaching parked tasks through
-  the wakers the driver already holds. No per-task registry.
+- [ ] **Shutdown future.** A task parked on an idle connection does not see the
+  shutdown flag, and uses up the whole `shutdown_grace`.
 
 ### Bugs
 - [ ] **B2** `has_deferred_completions` ignores `IORING_SQ_CQ_OVERFLOW`, so

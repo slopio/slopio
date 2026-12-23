@@ -58,6 +58,10 @@ impl fmt::Display for Plan {
                 write!(f, ", SQ threads on {}", cpus(&g.sq_cpus))?;
             }
             write!(f, "; ring {}; net {}", ring(&g.options), net(&g.options))?;
+            if !g.options.shutdown_grace.is_zero() {
+                let grace = duration(g.options.shutdown_grace);
+                write!(f, "; shutdown_grace {grace}")?;
+            }
         }
         Ok(())
     }
@@ -160,6 +164,7 @@ mod tests {
             net: NetOptions {
                 steer_connections: true,
             },
+            shutdown_grace: Duration::from_secs(5),
         };
         let plan = Plan {
             allowed: (0..10).collect(),
@@ -185,7 +190,7 @@ mod tests {
             plan.to_string(),
             "slopio: topology of 8 threads, allowed CPUs 0-9, parallelism 10\n\
              slopio:   group 0   threads 0-1     CPUs 9,8, SQ threads on CPUs 7,6; ring sqpoll idle 1s; net plain\n\
-             slopio:   per_core  threads 2-7     CPUs 0-5; ring defer_taskrun coop_taskrun napi_busy_poll 50µs; net steer_connections"
+             slopio:   per_core  threads 2-7     CPUs 0-5; ring defer_taskrun coop_taskrun napi_busy_poll 50µs; net steer_connections; shutdown_grace 5s"
         );
         assert_eq!(plan.steering(), [0, 1, 2, 3, 4, 5]);
     }

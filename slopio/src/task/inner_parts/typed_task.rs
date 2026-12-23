@@ -62,6 +62,11 @@ impl<F: Future> TypedTask<F> {
         header.wakers.set(header.wakers.get() + 1);
         if header.killed.get() {
             Self::reap(state);
+            // Only a runtime winding down kills a task still awaited: its awaiter goes next.
+            let awaiter = unsafe { &mut (*ptr).waker }.waker.take();
+            if let Some(waker) = awaiter {
+                waker.wake();
+            }
         } else if let State::Running(future) = state {
             let pinned = unsafe { pin::Pin::new_unchecked(future) };
             let raw_waker = crate::task::waker::raw_waker::<F>(ptr as *const _);

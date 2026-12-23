@@ -44,6 +44,14 @@ impl TypeAgnosticTask {
         TASK_LIST.with(|ctx| ctx.push(self));
     }
 
+    /// Drops the future now, for a task just popped from the queue. A handle to
+    /// it stays valid, and never completes.
+    #[cold]
+    pub fn reap(self) {
+        self.header().killed.set(true);
+        self.poll();
+    }
+
     pub fn poll(self) {
         // Copied out: the task may be freed by its own poll.
         let (ptr, vtable) = (self.ptr, self.header().vtable);

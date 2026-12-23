@@ -215,6 +215,11 @@ impl<const MILLIS: u64> Timers<MILLIS> {
         token
     }
 
+    /// The wakers of the timers still armed.
+    pub(crate) fn wakers(&self) -> impl Iterator<Item = &Waker> {
+        self.wakers.inner.iter().flatten()
+    }
+
     fn drop_front(&mut self, n: usize) {
         self.wakers.pop_n(n);
         self.active.pop_n(n);

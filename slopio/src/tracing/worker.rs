@@ -61,6 +61,8 @@ pub(super) struct Worker {
     /// The collector was given up on: a batch dropped now is lost.
     abandoned: bool,
     exporter: Option<Waker>,
+    /// What the wakers of the exporter's task point to; only ever compared.
+    exporter_task: *const (),
 }
 
 thread_local!(pub(super) static WORKER: RefCell<Worker> = const {
@@ -76,6 +78,7 @@ thread_local!(pub(super) static WORKER: RefCell<Worker> = const {
         closing: false,
         abandoned: false,
         exporter: None,
+        exporter_task: std::ptr::null(),
     })
 });
 
@@ -170,6 +173,8 @@ pub async fn traced<C: Collector + 'static, F: Future>(mut collector: C, root: F
     let exporter = Exporter::install();
     let mut export = KillOnDrop(Some(in_task(Place::Muted, || {
         crate::spawn(async move {
+            let task = poll_fn(|cx| Poll::Ready(cx.waker().data())).await;
+            WORKER.with_borrow_mut(|w| w.exporter_task = task);
             let every = collector.metrics_every();
             let mut due = pin!(elapsed(every.map(first_delay)));
             loop {
@@ -205,6 +210,11 @@ pub async fn traced<C: Collector + 'static, F: Future>(mut collector: C, root: F
     output
 }
 
+/// Whether `waker` is that of the task exporting this thread's spans.
+pub(crate) fn is_exporter(waker: &Waker) -> bool {
+    WORKER.with_borrow(|w| !w.exporter_task.is_null() && w.exporter_task == waker.data())
+}
+
 async fn elapsed(delay: Option<Duration>) {
     match delay {
         Some(delay) => Sleep::during(delay).await,
@@ -225,6 +235,7 @@ struct KillOnDrop(Option<Handle<()>>);
 
 impl Drop for KillOnDrop {
     fn drop(&mut self) {
+        WORKER.with_borrow_mut(|w| w.exporter_task = std::ptr::null());
         if let Some(task) = self.0.take() {
             task.kill();
         }
